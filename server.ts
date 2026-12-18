@@ -1,59 +1,68 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
-import { createSessionToken, requireAuth } from './server/auth.ts';
+import {
+  checkAuthRateLimit,
+  clearAuthFailures,
+  createSessionToken,
+  listActiveSessions,
+  recordAuthFailure,
+  requireAuth,
+  revokeAllUserSessions,
+  revokeSessionByJti,
+  validatePasswordStrength,
+} from './server/auth.ts';
 import type { AuthenticatedRequest } from './server/auth.ts';
 import {
-  computeTxHash,
   createNotification,
   db,
   evaluateBudgetAlerts,
-  getDemoUserId,
+  getPublicUserById,
   hashPassword,
-  maskAccountNumber,
+  PUBLIC_USER_SELECT,
   verifyPassword,
 } from './server/db.ts';
 import {
-  fetchSandboxAATransactions,
-  generateSampleStatementCsv,
-  parseCsvBufferInMemory,
-} from './server/parser.ts';
+  createOtpChallenge,
+  normalizeEmailAddress,
+  resendOtpChallenge,
+  verifyOtpChallenge,
+} from './server/otp.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
+const MAX_AMOUNT = 100_000_000;
 const app = express();
 
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '512kb' }));
 
-// Zero-disk-storage multer configuration: CSV buffers stay strictly in memory and are discarded after parsing.
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (req.path.startsWith('/api')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
 });
 
-const VALID_TYPES = new Set(['Income', 'Expense']);
 const VALID_CATEGORIES = new Set([
   'Food',
   'Shopping',
-  'Travel',
+  'Transportation',
   'Education',
+  'Entertainment',
   'Bills',
   'Healthcare',
-  'Entertainment',
-  'Salary',
-  'Business',
-  'Freelancing',
-  'Investments',
   'Other',
 ]);
-const VALID_METHODS = new Set([
+
+const VALID_PAYMENT_METHODS = new Set([
   'Google Pay',
   'PhonePe',
   'Paytm',
-  'PayPal',
   'Cash',
   'Debit Card',
   'Credit Card',
@@ -62,56 +71,268 @@ const VALID_METHODS = new Set([
   'Other',
 ]);
 
-// --- Auth Routes ---
+// --- 01 & 02: Registration, Google Sign-In, 2-Step Gmail OTP & Session Security Modules ---
 
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
+  const rateKey = `reg:${req.ip || 'unknown'}`;
+  const limit = checkAuthRateLimit(rateKey);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Too many registration attempts. Try again in ${limit.retryAfterSec}s.` });
+    return;
+  }
+
   const name = String(req.body?.name ?? '').trim();
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const email = normalizeEmailAddress(String(req.body?.email ?? ''));
   const password = String(req.body?.password ?? '');
+  const enable2fa = req.body?.enable_2fa === undefined ? true : Boolean(req.body.enable_2fa);
+  const gmailAccessToken =
+    typeof req.body?.gmail_access_token === 'string' ? req.body.gmail_access_token : undefined;
 
-  if (!name || name.length < 2) {
-    res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
+  if (!name || name.length < 2 || name.length > 80) {
+    res.status(400).json({ error: 'Please enter your full name (2 to 80 characters).' });
     return;
   }
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (!email) {
+    res.status(400).json({ error: 'Please enter a valid Gmail or email address.' });
     return;
   }
-  if (password.length < 6) {
-    res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+  const pwErr = validatePasswordStrength(password);
+  if (pwErr) {
+    res.status(400).json({ error: pwErr });
     return;
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) {
+  const existing = db
+    .prepare('SELECT id, email_verified FROM USERS WHERE email = ?')
+    .get(email) as { id: number; email_verified: number } | undefined;
+
+  if (existing && existing.email_verified === 1) {
+    recordAuthFailure(rateKey);
     res.status(409).json({ error: 'An account with this email already exists.' });
     return;
   }
 
-  const passwordHash = hashPassword(password);
-  const result = db
-    .prepare('INSERT INTO users (name, email, password_hash, currency) VALUES (?, ?, ?, ?)')
-    .run(name, email, passwordHash, 'INR');
+  clearAuthFailures(rateKey);
+  const hashedPassword = hashPassword(password);
+  let userId: number;
 
-  const userId = Number(result.lastInsertRowid);
-  createNotification(
+  if (existing && existing.email_verified === 0) {
+    userId = existing.id;
+    db.prepare(
+      `UPDATE USERS
+       SET name = ?, password = ?, auth_provider = 'password', two_factor_enabled = 0
+       WHERE id = ?`
+    ).run(name, hashedPassword, userId);
+  } else {
+    const result = db
+      .prepare(
+        `INSERT INTO USERS (name, email, password, email_verified, auth_provider, two_factor_enabled)
+         VALUES (?, ?, ?, 0, 'password', 0)`
+      )
+      .run(name, email, hashedPassword);
+    userId = Number(result.lastInsertRowid);
+    createNotification(
+      userId,
+      'Welcome to SpendWise',
+      'Complete Gmail OTP verification to activate 2-step sign-in protection.',
+      'info'
+    );
+  }
+
+  const challenge = await createOtpChallenge({
     userId,
-    'Welcome to SpendWise',
-    'Your privacy-first ledger is ready. Log your first transaction or import a CSV bank statement.',
-    'info'
-  );
+    purpose: 'register_verify',
+    targetEmail: email,
+    gmailAccessToken,
+    payload: {
+      enable_2fa: enable2fa,
+    },
+  });
 
-  const user = db
-    .prepare('SELECT id, name, email, currency, created_at FROM users WHERE id = ?')
-    .get(userId);
-  const token = createSessionToken(userId, email);
-
-  res.status(201).json({ token, user });
+  res.status(201).json({
+    requires_otp: true,
+    purpose: 'register_verify',
+    ...challenge,
+  });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
+function sanitizeGoogleAvatarUrl(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, 500);
+    }
+  } catch {
+    // Ignore malformed avatar URL
+  }
+  return '';
+}
+
+async function fetchGoogleProfileDetails(accessToken: string): Promise<
+  | {
+      ok: true;
+      email: string;
+      name: string;
+      given_name: string;
+      family_name: string;
+      avatar_url: string;
+      google_sub: string;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  let profile: {
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+    given_name?: string;
+    family_name?: string;
+    picture?: string;
+  };
+  try {
+    const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!userInfoRes.ok) {
+      return { ok: false, status: 401, error: 'Unable to verify Google account. Please sign in again.' };
+    }
+    profile = (await userInfoRes.json()) as typeof profile;
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      error: 'Could not reach Google verification service. Please try again.',
+    };
+  }
+
+  const email = normalizeEmailAddress(String(profile.email ?? ''));
+  if (!email || profile.email_verified === false) {
+    return { ok: false, status: 401, error: 'A verified Google email address is required.' };
+  }
+
+  const rawName = String(profile.name ?? email.split('@')[0] ?? 'SpendWise User').trim();
+  const safeName = rawName.slice(0, 80) || 'SpendWise User';
+  const givenName = String(profile.given_name ?? '').trim().slice(0, 60);
+  const familyName = String(profile.family_name ?? '').trim().slice(0, 60);
+  const avatarUrl = sanitizeGoogleAvatarUrl(profile.picture);
+  const googleSub = String(profile.sub ?? '').trim().slice(0, 128);
+
+  return {
+    ok: true,
+    email,
+    name: safeName,
+    given_name: givenName,
+    family_name: familyName,
+    avatar_url: avatarUrl,
+    google_sub: googleSub,
+  };
+}
+
+app.post('/api/auth/google', async (req, res) => {
+  const rateKey = `google:${req.ip || 'unknown'}`;
+  const limit = checkAuthRateLimit(rateKey);
+  if (!limit.allowed) {
+    res.status(429).json({
+      error: `Too many sign-in attempts. Please wait ${limit.retryAfterSec}s before trying again.`,
+    });
+    return;
+  }
+
+  const accessToken = String(req.body?.access_token ?? '').replace(/[\r\n]/g, '').trim();
+  if (!accessToken) {
+    res.status(400).json({ error: 'Google access token is required.' });
+    return;
+  }
+
+  const fetched = await fetchGoogleProfileDetails(accessToken);
+  if (!fetched.ok) {
+    if (fetched.status === 401) recordAuthFailure(rateKey);
+    res.status(fetched.status).json({ error: fetched.error });
+    return;
+  }
+
+  clearAuthFailures(rateKey);
+
+  const existing = db
+    .prepare('SELECT id FROM USERS WHERE email = ?')
+    .get(fetched.email) as { id: number } | undefined;
+
+  let userId: number;
+  if (existing) {
+    userId = existing.id;
+    db.prepare(
+      `UPDATE USERS
+       SET name = ?,
+           email_verified = 1,
+           auth_provider = 'google',
+           avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
+           given_name = CASE WHEN ? != '' THEN ? ELSE given_name END,
+           family_name = CASE WHEN ? != '' THEN ? ELSE family_name END,
+           google_sub = CASE WHEN ? != '' THEN ? ELSE google_sub END,
+           last_google_sync = datetime('now')
+       WHERE id = ?`
+    ).run(
+      fetched.name,
+      fetched.avatar_url,
+      fetched.avatar_url,
+      fetched.given_name,
+      fetched.given_name,
+      fetched.family_name,
+      fetched.family_name,
+      fetched.google_sub,
+      fetched.google_sub,
+      userId
+    );
+  } else {
+    const placeholderHash = hashPassword(
+      `GAuth_${Date.now()}_${Math.random().toString(36).slice(2)}_${fetched.email}`
+    );
+    const result = db
+      .prepare(
+        `INSERT INTO USERS (
+           name, email, password, email_verified, auth_provider,
+           avatar_url, given_name, family_name, google_sub, last_google_sync, two_factor_enabled
+         )
+         VALUES (?, ?, ?, 1, 'google', ?, ?, ?, ?, datetime('now'), 1)`
+      )
+      .run(
+        fetched.name,
+        fetched.email,
+        placeholderHash,
+        fetched.avatar_url,
+        fetched.given_name,
+        fetched.family_name,
+        fetched.google_sub
+      );
+    userId = Number(result.lastInsertRowid);
+    createNotification(
+      userId,
+      'Welcome to SpendWise',
+      `Signed in with Google (${fetched.name} · ${fetched.email}). Your Google profile details were synced.`,
+      'success'
+    );
+  }
+
+  const token = createSessionToken(userId, fetched.email, String(req.headers['user-agent'] ?? ''));
+  const user = getPublicUserById(userId);
+  res.json({ requires_otp: false, token, user });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const email = normalizeEmailAddress(String(req.body?.email ?? '')) ?? '';
   const password = String(req.body?.password ?? '');
+  const gmailAccessToken =
+    typeof req.body?.gmail_access_token === 'string' ? req.body.gmail_access_token : undefined;
+  const rateKey = `login:${req.ip || 'unknown'}:${email}`;
+  const limit = checkAuthRateLimit(rateKey);
+  if (!limit.allowed) {
+    res.status(429).json({
+      error: `Too many failed sign-in attempts. Please wait ${limit.retryAfterSec}s before trying again.`,
+    });
+    return;
+  }
 
   if (!email || !password) {
     res.status(400).json({ error: 'Email and password are required.' });
@@ -119,52 +340,148 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const row = db
-    .prepare('SELECT id, name, email, password_hash, currency, created_at FROM users WHERE email = ?')
+    .prepare(
+      `SELECT id, name, email, password, email_verified, auth_provider, two_factor_enabled
+       FROM USERS WHERE email = ?`
+    )
     .get(email) as
     | {
         id: number;
         name: string;
         email: string;
-        password_hash: string;
-        currency: string;
-        created_at: string;
+        password: string;
+        email_verified: number;
+        auth_provider: string;
+        two_factor_enabled: number;
       }
     | undefined;
 
-  if (!row || !verifyPassword(password, row.password_hash)) {
+  if (!row || !verifyPassword(password, row.password)) {
+    recordAuthFailure(rateKey);
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
 
-  const token = createSessionToken(row.id, row.email);
-  const user = {
-    id: row.id,
-    name: row.name,
-    email: row.email,
-    currency: row.currency,
-    created_at: row.created_at,
-  };
+  clearAuthFailures(rateKey);
+
+  if (row.two_factor_enabled === 1 || row.email_verified === 0) {
+    const purpose = row.email_verified === 0 ? 'register_verify' : 'login_2fa';
+    const challenge = await createOtpChallenge({
+      userId: row.id,
+      purpose,
+      targetEmail: row.email,
+      gmailAccessToken,
+      payload: purpose === 'register_verify' ? { enable_2fa: true } : undefined,
+    });
+    res.json({
+      requires_otp: true,
+      purpose,
+      ...challenge,
+    });
+    return;
+  }
+
+  const token = createSessionToken(row.id, row.email, String(req.headers['user-agent'] ?? ''));
+  const user = getPublicUserById(row.id);
+  res.json({ requires_otp: false, token, user });
+});
+
+app.post('/api/auth/verify-otp', (req, res) => {
+  const challengeToken = String(req.body?.challenge_token ?? '').trim();
+  const otp = String(req.body?.otp ?? '').trim();
+  if (!challengeToken || !otp) {
+    res.status(400).json({ error: 'Verification token and 6-digit OTP are required.' });
+    return;
+  }
+
+  const verified = verifyOtpChallenge({
+    challengeToken,
+    otp,
+    allowedPurposes: ['register_verify', 'login_2fa'],
+    rateKey: `otp:${req.ip || 'unknown'}:${challengeToken.slice(0, 12)}`,
+  });
+
+  if (!verified.ok) {
+    res.status(verified.status).json({ error: verified.error });
+    return;
+  }
+
+  const userRow = db
+    .prepare('SELECT id, email FROM USERS WHERE id = ?')
+    .get(verified.userId) as { id: number; email: string } | undefined;
+
+  if (!userRow) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+
+  if (verified.purpose === 'register_verify') {
+    const enable2fa = verified.payload.enable_2fa === false ? 0 : 1;
+
+    db.prepare(
+      `UPDATE USERS
+       SET email_verified = 1,
+           two_factor_enabled = ?
+       WHERE id = ?`
+    ).run(enable2fa, userRow.id);
+
+    createNotification(
+      userRow.id,
+      'Gmail Address Verified',
+      'Your Gmail / email address has been verified via 6-digit OTP.',
+      'success'
+    );
+  }
+
+  const token = createSessionToken(userRow.id, userRow.email, String(req.headers['user-agent'] ?? ''));
+  const user = getPublicUserById(userRow.id);
   res.json({ token, user });
 });
 
-app.post('/api/auth/demo', (_req, res) => {
-  const demoUserId = getDemoUserId();
-  const user = db
-    .prepare('SELECT id, name, email, currency, created_at FROM users WHERE id = ?')
-    .get(demoUserId) as { id: number; name: string; email: string; currency: string; created_at: string };
+app.post('/api/auth/resend-otp', async (req, res) => {
+  const challengeToken = String(req.body?.challenge_token ?? '').trim();
+  const gmailAccessToken =
+    typeof req.body?.gmail_access_token === 'string' ? req.body.gmail_access_token : undefined;
+  if (!challengeToken) {
+    res.status(400).json({ error: 'Verification token is required.' });
+    return;
+  }
 
-  const token = createSessionToken(user.id, user.email);
-  res.json({ token, user });
+  const rateKey = `resend:${req.ip || 'unknown'}`;
+  const limit = checkAuthRateLimit(rateKey);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Too many OTP resend requests. Wait ${limit.retryAfterSec}s.` });
+    return;
+  }
+
+  const resent = await resendOtpChallenge(challengeToken, undefined, gmailAccessToken);
+  if (!resent.ok) {
+    if (resent.status === 429) recordAuthFailure(rateKey);
+    res.status(resent.status).json({ error: resent.error });
+    return;
+  }
+
+  res.json(resent);
+});
+
+app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+  if (req.sessionJti && req.userId) {
+    revokeSessionByJti(req.sessionJti, req.userId);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/logout-all', requireAuth, (req: AuthenticatedRequest, res) => {
+  revokeAllUserSessions(req.userId!);
+  res.json({ ok: true });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-  const user = db
-    .prepare('SELECT id, name, email, currency, created_at FROM users WHERE id = ?')
-    .get(req.userId!);
+  const user = getPublicUserById(req.userId!);
   res.json({ user });
 });
 
-// --- Dashboard Summary ---
+// --- 03: Dashboard Module ---
 
 app.get('/api/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
@@ -174,34 +491,47 @@ app.get('/api/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
     ? String(req.query.month)
     : defaultMonth;
 
-  const totals = db
-    .prepare(
-      `SELECT
-        COALESCE(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 0) AS total_income,
-        COALESCE(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 0) AS total_expenses
-       FROM transactions
-       WHERE user_id = ?`
-    )
-    .get(userId) as { total_income: number; total_expenses: number };
+  const totalIncRow = db
+    .prepare('SELECT COALESCE(SUM(amount), 0) AS total_income FROM INCOMES WHERE user_id = ?')
+    .get(userId) as { total_income: number };
 
-  const monthTotals = db
+  const totalExpRow = db
+    .prepare('SELECT COALESCE(SUM(amount), 0) AS total_expenses FROM EXPENSES WHERE user_id = ?')
+    .get(userId) as { total_expenses: number };
+
+  const monthIncRow = db
     .prepare(
-      `SELECT
-        COALESCE(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 0) AS month_income,
-        COALESCE(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 0) AS month_expenses
-       FROM transactions
-       WHERE user_id = ? AND substr(date, 1, 7) = ?`
+      `SELECT COALESCE(SUM(amount), 0) AS month_income
+       FROM INCOMES
+       WHERE user_id = ? AND substr(income_date, 1, 7) = ?`
     )
-    .get(userId, monthYear) as { month_income: number; month_expenses: number };
+    .get(userId, monthYear) as { month_income: number };
+
+  const monthExpRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS month_expenses
+       FROM EXPENSES
+       WHERE user_id = ? AND substr(expense_date, 1, 7) = ?`
+    )
+    .get(userId, monthYear) as { month_expenses: number };
 
   const budget =
     (db
-      .prepare('SELECT * FROM budgets WHERE user_id = ? AND month_year = ?')
+      .prepare('SELECT * FROM BUDGETS WHERE user_id = ? AND month_year = ?')
       .get(userId, monthYear) as
-      | { id: number; user_id: number; month_year: string; limit_amount: number; created_at: string; updated_at: string }
+      | {
+          id: number;
+          user_id: number;
+          month_year: string;
+          limit_amount: number;
+          created_at: string;
+          updated_at: string;
+        }
       | undefined) ?? null;
 
-  const budgetPercent = budget ? Math.round((monthTotals.month_expenses / budget.limit_amount) * 100) : 0;
+  const budgetPercent = budget
+    ? Math.round((monthExpRow.month_expenses / budget.limit_amount) * 100)
+    : 0;
   let budgetStatus: 'none' | 'normal' | 'warning' | 'exceeded' = 'none';
   if (budget) {
     if (budgetPercent >= 100) budgetStatus = 'exceeded';
@@ -212,8 +542,8 @@ app.get('/api/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
   const categoryBreakdown = db
     .prepare(
       `SELECT category, ROUND(SUM(amount), 2) AS total
-       FROM transactions
-       WHERE user_id = ? AND type = 'Expense' AND substr(date, 1, 7) = ?
+       FROM EXPENSES
+       WHERE user_id = ? AND substr(expense_date, 1, 7) = ?
        GROUP BY category
        ORDER BY total DESC`
     )
@@ -222,547 +552,504 @@ app.get('/api/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
   const paymentMethodBreakdown = db
     .prepare(
       `SELECT payment_method, ROUND(SUM(amount), 2) AS total
-       FROM transactions
-       WHERE user_id = ? AND type = 'Expense' AND substr(date, 1, 7) = ?
+       FROM EXPENSES
+       WHERE user_id = ? AND substr(expense_date, 1, 7) = ?
        GROUP BY payment_method
        ORDER BY total DESC`
     )
     .all(userId, monthYear);
 
-  const monthlyTrend = db
+  const incomeMonths = db
     .prepare(
-      `SELECT
-        substr(date, 1, 7) AS month,
-        ROUND(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 2) AS income,
-        ROUND(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 2) AS expenses
-       FROM transactions
-       WHERE user_id = ?
-       GROUP BY substr(date, 1, 7)
-       ORDER BY month ASC
-       LIMIT 6`
+      `SELECT substr(income_date, 1, 7) AS month, ROUND(SUM(amount), 2) AS income
+       FROM INCOMES WHERE user_id = ? GROUP BY substr(income_date, 1, 7)`
     )
+    .all(userId) as Array<{ month: string; income: number }>;
+
+  const expenseMonths = db
+    .prepare(
+      `SELECT substr(expense_date, 1, 7) AS month, ROUND(SUM(amount), 2) AS expenses
+       FROM EXPENSES WHERE user_id = ? GROUP BY substr(expense_date, 1, 7)`
+    )
+    .all(userId) as Array<{ month: string; expenses: number }>;
+
+  const trendMap = new Map<string, { month: string; income: number; expenses: number }>();
+  for (const row of incomeMonths) {
+    trendMap.set(row.month, { month: row.month, income: row.income, expenses: 0 });
+  }
+  for (const row of expenseMonths) {
+    const existing = trendMap.get(row.month) ?? { month: row.month, income: 0, expenses: 0 };
+    existing.expenses = row.expenses;
+    trendMap.set(row.month, existing);
+  }
+  const monthlyTrend = Array.from(trendMap.values())
+    .sort((a, b) => a.month.localeCompare(b.month))
+    .slice(-6);
+
+  const recentIncomes = db
+    .prepare('SELECT * FROM INCOMES WHERE user_id = ? ORDER BY income_date DESC, id DESC LIMIT 5')
     .all(userId);
 
-  const recentTransactions = db
-    .prepare(
-      `SELECT t.*, b.bank_name, b.masked_number
-       FROM transactions t
-       LEFT JOIN bank_accounts b ON t.account_id = b.id
-       WHERE t.user_id = ?
-       ORDER BY t.date DESC, t.id DESC
-       LIMIT 8`
-    )
+  const recentExpenses = db
+    .prepare('SELECT * FROM EXPENSES WHERE user_id = ? ORDER BY expense_date DESC, id DESC LIMIT 5')
     .all(userId);
 
   const unreadRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0')
+    .prepare('SELECT COUNT(*) AS cnt FROM NOTIFICATIONS WHERE user_id = ? AND is_read = 0')
     .get(userId) as { cnt: number };
 
   res.json({
     month_year: monthYear,
-    total_income: totals.total_income,
-    total_expenses: totals.total_expenses,
-    available_balance: totals.total_income - totals.total_expenses,
-    month_income: monthTotals.month_income,
-    month_expenses: monthTotals.month_expenses,
+    total_income: totalIncRow.total_income,
+    total_expenses: totalExpRow.total_expenses,
+    available_balance: totalIncRow.total_income - totalExpRow.total_expenses,
+    month_income: monthIncRow.month_income,
+    month_expenses: monthExpRow.month_expenses,
     budget,
     budget_percent: budgetPercent,
     budget_status: budgetStatus,
     category_breakdown: categoryBreakdown,
     payment_method_breakdown: paymentMethodBreakdown,
     monthly_trend: monthlyTrend,
-    recent_transactions: recentTransactions,
+    recent_incomes: recentIncomes,
+    recent_expenses: recentExpenses,
     unread_notifications: unreadRow.cnt,
   });
 });
 
-// --- Transactions CRUD ---
+// --- 04: Income Management Module (INCOMES table) ---
 
-app.get('/api/transactions', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/incomes', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
-  const conditions = ['t.user_id = ?'];
+  const conditions = ['user_id = ?'];
   const params: Array<string | number> = [userId];
-
-  const type = String(req.query.type ?? '').trim();
-  if (type && VALID_TYPES.has(type)) {
-    conditions.push('t.type = ?');
-    params.push(type);
-  }
-
-  const category = String(req.query.category ?? '').trim();
-  if (category && category !== 'All') {
-    conditions.push('t.category = ?');
-    params.push(category);
-  }
-
-  const paymentMethod = String(req.query.payment_method ?? '').trim();
-  if (paymentMethod && paymentMethod !== 'All') {
-    conditions.push('t.payment_method = ?');
-    params.push(paymentMethod);
-  }
 
   const source = String(req.query.source ?? '').trim();
   if (source && source !== 'All') {
-    conditions.push('t.source = ?');
+    conditions.push('source = ?');
     params.push(source);
   }
 
   const fromDate = String(req.query.from ?? '').trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
-    conditions.push('t.date >= ?');
+    conditions.push('income_date >= ?');
     params.push(fromDate);
   }
 
   const toDate = String(req.query.to ?? '').trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
-    conditions.push('t.date <= ?');
+    conditions.push('income_date <= ?');
     params.push(toDate);
-  }
-
-  const month = String(req.query.month ?? '').trim();
-  if (/^\d{4}-\d{2}$/.test(month)) {
-    conditions.push('substr(t.date, 1, 7) = ?');
-    params.push(month);
   }
 
   const q = String(req.query.q ?? '').trim();
   if (q) {
-    conditions.push('(LOWER(t.description) LIKE ? OR LOWER(t.category) LIKE ?)');
+    conditions.push('LOWER(source) LIKE ?');
+    params.push(`%${q.toLowerCase()}%`);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT * FROM INCOMES WHERE ${conditions.join(' AND ')} ORDER BY income_date DESC, id DESC`
+    )
+    .all(...params);
+  res.json({ incomes: rows });
+});
+
+app.post('/api/incomes', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const source = String(req.body?.source ?? '').trim();
+  const amount = Number(req.body?.amount);
+  const incomeDate = String(req.body?.income_date ?? '').trim();
+
+  if (!source || source.length < 2 || source.length > 80) {
+    res.status(400).json({ error: 'Please enter a valid income source (2 to 80 characters).' });
+    return;
+  }
+  if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_AMOUNT) {
+    res.status(400).json({ error: 'Income amount must be between ₹0.01 and ₹10,00,00,000.' });
+    return;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(incomeDate)) {
+    res.status(400).json({ error: 'Please select a valid income date (YYYY-MM-DD).' });
+    return;
+  }
+
+  const result = db
+    .prepare('INSERT INTO INCOMES (user_id, source, amount, income_date) VALUES (?, ?, ?, ?)')
+    .run(userId, source, Number(amount.toFixed(2)), incomeDate);
+
+  createNotification(
+    userId,
+    'Income Recorded',
+    `+₹${amount.toLocaleString('en-IN')} from ${source} on ${incomeDate}`,
+    'success'
+  );
+
+  const created = db
+    .prepare('SELECT * FROM INCOMES WHERE id = ?')
+    .get(Number(result.lastInsertRowid));
+  res.status(201).json({ income: created });
+});
+
+app.put('/api/incomes/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const incomeId = Number(req.params.id);
+  if (!Number.isInteger(incomeId) || incomeId <= 0) {
+    res.status(400).json({ error: 'Invalid income ID.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id FROM INCOMES WHERE id = ? AND user_id = ?')
+    .get(incomeId, userId);
+
+  if (!existing) {
+    res.status(404).json({ error: 'Income record not found.' });
+    return;
+  }
+
+  const source = String(req.body?.source ?? '').trim();
+  const amount = Number(req.body?.amount);
+  const incomeDate = String(req.body?.income_date ?? '').trim();
+
+  if (
+    !source ||
+    source.length > 80 ||
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    amount > MAX_AMOUNT ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(incomeDate)
+  ) {
+    res.status(400).json({ error: 'Please enter valid source, amount, and date.' });
+    return;
+  }
+
+  db.prepare(
+    'UPDATE INCOMES SET source = ?, amount = ?, income_date = ? WHERE id = ? AND user_id = ?'
+  ).run(source, Number(amount.toFixed(2)), incomeDate, incomeId, userId);
+
+  const updated = db
+    .prepare('SELECT * FROM INCOMES WHERE id = ? AND user_id = ?')
+    .get(incomeId, userId);
+  res.json({ income: updated });
+});
+
+app.delete('/api/incomes/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const incomeId = Number(req.params.id);
+  if (!Number.isInteger(incomeId) || incomeId <= 0) {
+    res.status(400).json({ error: 'Invalid income ID.' });
+    return;
+  }
+  const result = db
+    .prepare('DELETE FROM INCOMES WHERE id = ? AND user_id = ?')
+    .run(incomeId, userId);
+
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Income record not found.' });
+    return;
+  }
+  res.json({ deleted: true });
+});
+
+// --- 05 & 06: Expense Management & Manage Expenses Modules (EXPENSES table) ---
+
+app.get('/api/expenses', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const conditions = ['user_id = ?'];
+  const params: Array<string | number> = [userId];
+
+  const category = String(req.query.category ?? '').trim();
+  if (category && category !== 'All') {
+    conditions.push('category = ?');
+    params.push(category);
+  }
+
+  const paymentMethod = String(req.query.payment_method ?? '').trim();
+  if (paymentMethod && paymentMethod !== 'All') {
+    conditions.push('payment_method = ?');
+    params.push(paymentMethod);
+  }
+
+  const fromDate = String(req.query.from ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
+    conditions.push('expense_date >= ?');
+    params.push(fromDate);
+  }
+
+  const toDate = String(req.query.to ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+    conditions.push('expense_date <= ?');
+    params.push(toDate);
+  }
+
+  const q = String(req.query.q ?? '').trim();
+  if (q) {
+    conditions.push('(LOWER(title) LIKE ? OR LOWER(category) LIKE ?)');
     const pattern = `%${q.toLowerCase()}%`;
     params.push(pattern, pattern);
   }
 
-  const sql = `
-    SELECT t.*, b.bank_name, b.masked_number
-    FROM transactions t
-    LEFT JOIN bank_accounts b ON t.account_id = b.id
-    WHERE ${conditions.join(' AND ')}
-    ORDER BY t.date DESC, t.id DESC
-  `;
-
-  const rows = db.prepare(sql).all(...params);
-  res.json({ transactions: rows });
+  const rows = db
+    .prepare(
+      `SELECT * FROM EXPENSES WHERE ${conditions.join(' AND ')} ORDER BY expense_date DESC, id DESC`
+    )
+    .all(...params);
+  res.json({ expenses: rows });
 });
 
-app.post('/api/transactions', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/expenses', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
-  const date = String(req.body?.date ?? '').trim();
-  const description = String(req.body?.description ?? '').trim();
+  const title = String(req.body?.title ?? '').trim();
   const amount = Number(req.body?.amount);
-  const type = String(req.body?.type ?? '').trim();
   const category = String(req.body?.category ?? 'Other').trim();
-  const paymentMethod = String(req.body?.payment_method ?? 'UPI').trim();
+  const paymentMethod = String(req.body?.payment_method ?? 'Cash').trim();
+  const expenseDate = String(req.body?.expense_date ?? '').trim();
 
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    res.status(400).json({ error: 'Please provide a valid date (YYYY-MM-DD).' });
+  if (!title || title.length < 2 || title.length > 120) {
+    res.status(400).json({ error: 'Please enter an expense title (2 to 120 characters).' });
     return;
   }
-  if (!description || description.length < 2) {
-    res.status(400).json({ error: 'Please enter a short description.' });
-    return;
-  }
-  if (!Number.isFinite(amount) || amount <= 0) {
-    res.status(400).json({ error: 'Amount must be greater than zero.' });
-    return;
-  }
-  if (!VALID_TYPES.has(type)) {
-    res.status(400).json({ error: 'Type must be Income or Expense.' });
+  if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_AMOUNT) {
+    res.status(400).json({ error: 'Expense amount must be between ₹0.01 and ₹10,00,00,000.' });
     return;
   }
   if (!VALID_CATEGORIES.has(category)) {
-    res.status(400).json({ error: 'Invalid category selected.' });
+    res.status(400).json({ error: 'Please select a valid category.' });
     return;
   }
-  if (!VALID_METHODS.has(paymentMethod)) {
-    res.status(400).json({ error: 'Invalid payment method selected.' });
+  if (!VALID_PAYMENT_METHODS.has(paymentMethod)) {
+    res.status(400).json({ error: 'Please select a valid payment method.' });
+    return;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expenseDate)) {
+    res.status(400).json({ error: 'Please provide a valid expense date (YYYY-MM-DD).' });
     return;
   }
 
-  const txHash = computeTxHash(date, amount, description);
   const result = db
     .prepare(
-      `INSERT INTO transactions
-        (user_id, account_id, date, description, amount, type, category, payment_method, source, tx_hash)
-       VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'Manual', ?)`
+      `INSERT INTO EXPENSES (user_id, title, amount, category, payment_method, expense_date)
+       VALUES (?, ?, ?, ?, ?, ?)`
     )
-    .run(userId, date, description, Number(amount.toFixed(2)), type, category, paymentMethod, txHash);
+    .run(userId, title, Number(amount.toFixed(2)), category, paymentMethod, expenseDate);
 
   createNotification(
     userId,
-    `${type} Recorded`,
-    `${type === 'Income' ? '+' : '-'}₹${amount.toLocaleString('en-IN')} (${category}) via ${paymentMethod}`,
-    type === 'Income' ? 'success' : 'info'
+    'Expense Recorded',
+    `-₹${amount.toLocaleString('en-IN')} for ${title} (${category} · ${paymentMethod})`,
+    'info'
   );
+  evaluateBudgetAlerts(userId, expenseDate.slice(0, 7));
 
-  if (type === 'Expense') {
-    evaluateBudgetAlerts(userId, date.slice(0, 7));
-  }
-
-  const created = db.prepare('SELECT * FROM transactions WHERE id = ?').get(Number(result.lastInsertRowid));
-  res.status(201).json({ transaction: created });
+  const created = db
+    .prepare('SELECT * FROM EXPENSES WHERE id = ?')
+    .get(Number(result.lastInsertRowid));
+  res.status(201).json({ expense: created });
 });
 
-app.put('/api/transactions/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+app.put('/api/expenses/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
-  const txId = Number(req.params.id);
+  const expenseId = Number(req.params.id);
+  if (!Number.isInteger(expenseId) || expenseId <= 0) {
+    res.status(400).json({ error: 'Invalid expense ID.' });
+    return;
+  }
   const existing = db
-    .prepare('SELECT * FROM transactions WHERE id = ? AND user_id = ?')
-    .get(txId, userId) as { id: number; date: string; type: string } | undefined;
+    .prepare('SELECT id FROM EXPENSES WHERE id = ? AND user_id = ?')
+    .get(expenseId, userId);
 
   if (!existing) {
-    res.status(404).json({ error: 'Transaction not found.' });
+    res.status(404).json({ error: 'Expense record not found.' });
     return;
   }
 
-  const date = String(req.body?.date ?? existing.date).trim();
-  const description = String(req.body?.description ?? '').trim();
+  const title = String(req.body?.title ?? '').trim();
   const amount = Number(req.body?.amount);
-  const type = String(req.body?.type ?? existing.type).trim();
   const category = String(req.body?.category ?? 'Other').trim();
-  const paymentMethod = String(req.body?.payment_method ?? 'Other').trim();
+  const paymentMethod = String(req.body?.payment_method ?? 'Cash').trim();
+  const expenseDate = String(req.body?.expense_date ?? '').trim();
 
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !description || !Number.isFinite(amount) || amount <= 0) {
-    res.status(400).json({ error: 'Invalid transaction update fields.' });
+  if (
+    !title ||
+    title.length > 120 ||
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    amount > MAX_AMOUNT ||
+    !VALID_CATEGORIES.has(category) ||
+    !VALID_PAYMENT_METHODS.has(paymentMethod) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(expenseDate)
+  ) {
+    res.status(400).json({ error: 'Invalid expense update details.' });
     return;
   }
-  if (!VALID_TYPES.has(type) || !VALID_CATEGORIES.has(category) || !VALID_METHODS.has(paymentMethod)) {
-    res.status(400).json({ error: 'Invalid type, category, or payment method.' });
-    return;
-  }
 
-  const txHash = computeTxHash(date, amount, description);
   db.prepare(
-    `UPDATE transactions
-     SET date = ?, description = ?, amount = ?, type = ?, category = ?, payment_method = ?, tx_hash = ?
+    `UPDATE EXPENSES
+     SET title = ?, amount = ?, category = ?, payment_method = ?, expense_date = ?
      WHERE id = ? AND user_id = ?`
-  ).run(date, description, Number(amount.toFixed(2)), type, category, paymentMethod, txHash, txId, userId);
+  ).run(title, Number(amount.toFixed(2)), category, paymentMethod, expenseDate, expenseId, userId);
 
-  if (type === 'Expense') {
-    evaluateBudgetAlerts(userId, date.slice(0, 7));
-  }
+  evaluateBudgetAlerts(userId, expenseDate.slice(0, 7));
 
-  const updated = db.prepare('SELECT * FROM transactions WHERE id = ? AND user_id = ?').get(txId, userId);
-  res.json({ transaction: updated });
+  const updated = db
+    .prepare('SELECT * FROM EXPENSES WHERE id = ? AND user_id = ?')
+    .get(expenseId, userId);
+  res.json({ expense: updated });
 });
 
-app.delete('/api/transactions/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+app.delete('/api/expenses/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
-  const txId = Number(req.params.id);
+  const expenseId = Number(req.params.id);
+  if (!Number.isInteger(expenseId) || expenseId <= 0) {
+    res.status(400).json({ error: 'Invalid expense ID.' });
+    return;
+  }
   const result = db
-    .prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?')
-    .run(txId, userId);
+    .prepare('DELETE FROM EXPENSES WHERE id = ? AND user_id = ?')
+    .run(expenseId, userId);
 
   if (result.changes === 0) {
-    res.status(404).json({ error: 'Transaction not found.' });
+    res.status(404).json({ error: 'Expense record not found.' });
     return;
   }
   res.json({ deleted: true });
 });
 
-// --- Bank Import (Tier 1: Zero-Disk-Storage CSV & Tier 2: RBI AA Sandbox) ---
+// --- 07: Reports Module ---
 
-app.get('/api/import/sample-csv', (_req, res) => {
-  const csv = generateSampleStatementCsv();
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="spendwise-sample-statement.csv"');
-  res.send(csv);
-});
-
-app.post(
-  '/api/import/csv-preview',
-  requireAuth,
-  upload.single('file'),
-  (req: AuthenticatedRequest, res) => {
-    const userId = req.userId!;
-    const bankName = String(req.body?.bank_name ?? '').trim();
-    const last4 = String(req.body?.last4 ?? '').trim();
-
-    if (!bankName) {
-      res.status(400).json({ error: 'Please select a bank name.' });
-      return;
-    }
-    let maskedNumber: string;
-    try {
-      maskedNumber = maskAccountNumber(last4);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid last 4 digits.' });
-      return;
-    }
-
-    if (!req.file || !req.file.buffer) {
-      res.status(400).json({ error: 'Please attach a CSV statement file.' });
-      return;
-    }
-
-    try {
-      // Buffer is read directly in memory and garbage collected immediately after parsing.
-      const rows = parseCsvBufferInMemory(userId, req.file.buffer);
-      res.json({
-        bank_name: bankName,
-        masked_number: maskedNumber,
-        sync_type: 'CSV',
-        rows,
-      });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Unable to parse CSV statement.',
-      });
-    }
-  }
-);
-
-app.post('/api/aa/initiate', requireAuth, (req: AuthenticatedRequest, res) => {
-  const bankName = String(req.body?.bank_name ?? '').trim();
-  const last4 = String(req.body?.last4 ?? '').trim();
-  const mobile = String(req.body?.mobile ?? '').trim();
-
-  if (!bankName) {
-    res.status(400).json({ error: 'Please select your bank.' });
-    return;
-  }
-  let maskedNumber: string;
-  try {
-    maskedNumber = maskAccountNumber(last4);
-  } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid last 4 digits.' });
-    return;
-  }
-  if (!/^\d{10}$/.test(mobile.replace(/\D/g, '').slice(-10))) {
-    res.status(400).json({ error: 'Enter a valid 10-digit mobile number linked with your bank.' });
-    return;
-  }
-
-  const consentHandle = `aa-${crypto.randomBytes(6).toString('hex')}`;
-  const mode =
-    process.env.SETU_AA_CLIENT_ID && process.env.SETU_AA_CLIENT_SECRET
-      ? 'setu-sandbox'
-      : 'interactive-sandbox';
-
-  res.json({
-    consent_handle: consentHandle,
-    bank_name: bankName,
-    masked_number: maskedNumber,
-    mode,
-    consent_window_days: 30,
-  });
-});
-
-app.post('/api/aa/fetch', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/reports', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
-  const bankName = String(req.body?.bank_name ?? '').trim();
-  const last4 = String(req.body?.last4 ?? '').trim();
-  const otp = String(req.body?.otp ?? '').trim();
-  const consentHandle = String(req.body?.consent_handle ?? '').trim();
+  const granularity = String(req.query.granularity ?? 'monthly');
+  const now = new Date();
+  const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const monthYear = /^\d{4}-\d{2}$/.test(String(req.query.month ?? ''))
+    ? String(req.query.month)
+    : defaultMonth;
 
-  if (!bankName || !consentHandle) {
-    res.status(400).json({ error: 'Missing bank or consent handle.' });
-    return;
-  }
-  if (!/^\d{6}$/.test(otp)) {
-    res.status(400).json({ error: 'Please enter the 6-digit sandbox OTP (123456) on the consent screen.' });
-    return;
-  }
+  let incomeRows: Array<{ label: string; total: number }> = [];
+  let expenseRows: Array<{ label: string; total: number }> = [];
 
-  let maskedNumber: string;
-  try {
-    maskedNumber = maskAccountNumber(last4);
-  } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid last 4 digits.' });
-    return;
-  }
-
-  const rows = fetchSandboxAATransactions(userId, bankName);
-  res.json({
-    bank_name: bankName,
-    masked_number: maskedNumber,
-    sync_type: 'AA',
-    consent_handle: consentHandle,
-    rows,
-  });
-});
-
-app.post('/api/import/confirm', requireAuth, (req: AuthenticatedRequest, res) => {
-  const userId = req.userId!;
-  const bankName = String(req.body?.bank_name ?? '').trim();
-  const maskedNumber = String(req.body?.masked_number ?? '').trim();
-  const syncType = req.body?.sync_type === 'AA' ? 'AA' : 'CSV';
-  const consentHandle = req.body?.consent_handle ? String(req.body.consent_handle) : null;
-  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
-
-  if (!bankName || !/^XXXX\d{4}$/.test(maskedNumber)) {
-    res.status(400).json({ error: 'Masked account number (XXXX1234) and bank name are required.' });
-    return;
-  }
-  if (!rows.length) {
-    res.status(400).json({ error: 'No transactions selected for import.' });
-    return;
-  }
-
-  let importedCount = 0;
-  let skippedDuplicates = 0;
-  const affectedMonths = new Set<string>();
-
-  db.exec('BEGIN');
-  try {
-    let account = db
+  if (granularity === 'daily') {
+    incomeRows = db
       .prepare(
-        'SELECT id FROM bank_accounts WHERE user_id = ? AND bank_name = ? AND masked_number = ?'
+        `SELECT income_date AS label, ROUND(SUM(amount), 2) AS total
+         FROM INCOMES WHERE user_id = ? AND substr(income_date, 1, 7) = ?
+         GROUP BY income_date ORDER BY label ASC`
       )
-      .get(userId, bankName, maskedNumber) as { id: number } | undefined;
+      .all(userId, monthYear) as Array<{ label: string; total: number }>;
 
-    let accountId: number;
-    if (!account) {
-      const accRes = db
-        .prepare(
-          `INSERT INTO bank_accounts
-            (user_id, bank_name, masked_number, sync_type, consent_status, consent_handle, last_synced_at)
-           VALUES (?, ?, ?, ?, 'ACTIVE', ?, datetime('now'))`
-        )
-        .run(userId, bankName, maskedNumber, syncType, consentHandle);
-      accountId = Number(accRes.lastInsertRowid);
-    } else {
-      accountId = account.id;
-      db.prepare(
-        `UPDATE bank_accounts
-         SET sync_type = ?, consent_status = 'ACTIVE', consent_handle = COALESCE(?, consent_handle), last_synced_at = datetime('now')
-         WHERE id = ? AND user_id = ?`
-      ).run(syncType, consentHandle, accountId, userId);
-    }
+    expenseRows = db
+      .prepare(
+        `SELECT expense_date AS label, ROUND(SUM(amount), 2) AS total
+         FROM EXPENSES WHERE user_id = ? AND substr(expense_date, 1, 7) = ?
+         GROUP BY expense_date ORDER BY label ASC`
+      )
+      .all(userId, monthYear) as Array<{ label: string; total: number }>;
+  } else if (granularity === 'weekly') {
+    incomeRows = db
+      .prepare(
+        `SELECT strftime('%Y-W%W', income_date) AS label, ROUND(SUM(amount), 2) AS total
+         FROM INCOMES WHERE user_id = ?
+         GROUP BY strftime('%Y-W%W', income_date) ORDER BY label ASC LIMIT 12`
+      )
+      .all(userId) as Array<{ label: string; total: number }>;
 
-    const insertStmt = db.prepare(`
-      INSERT OR IGNORE INTO transactions
-        (user_id, account_id, date, description, amount, type, category, payment_method, source, tx_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    expenseRows = db
+      .prepare(
+        `SELECT strftime('%Y-W%W', expense_date) AS label, ROUND(SUM(amount), 2) AS total
+         FROM EXPENSES WHERE user_id = ?
+         GROUP BY strftime('%Y-W%W', expense_date) ORDER BY label ASC LIMIT 12`
+      )
+      .all(userId) as Array<{ label: string; total: number }>;
+  } else if (granularity === 'yearly') {
+    incomeRows = db
+      .prepare(
+        `SELECT substr(income_date, 1, 4) AS label, ROUND(SUM(amount), 2) AS total
+         FROM INCOMES WHERE user_id = ?
+         GROUP BY substr(income_date, 1, 4) ORDER BY label ASC`
+      )
+      .all(userId) as Array<{ label: string; total: number }>;
 
-    for (const item of rows) {
-      const date = String(item?.date ?? '').trim();
-      const description = String(item?.description ?? '').trim();
-      const amount = Number(item?.amount);
-      const type = String(item?.type ?? '').trim();
-      const category = String(item?.category ?? 'Other').trim();
-      const paymentMethod = String(item?.payment_method ?? 'Other').trim();
+    expenseRows = db
+      .prepare(
+        `SELECT substr(expense_date, 1, 4) AS label, ROUND(SUM(amount), 2) AS total
+         FROM EXPENSES WHERE user_id = ?
+         GROUP BY substr(expense_date, 1, 4) ORDER BY label ASC`
+      )
+      .all(userId) as Array<{ label: string; total: number }>;
+  } else {
+    incomeRows = db
+      .prepare(
+        `SELECT substr(income_date, 1, 7) AS label, ROUND(SUM(amount), 2) AS total
+         FROM INCOMES WHERE user_id = ?
+         GROUP BY substr(income_date, 1, 7) ORDER BY label ASC LIMIT 12`
+      )
+      .all(userId) as Array<{ label: string; total: number }>;
 
-      if (
-        !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
-        !description ||
-        !Number.isFinite(amount) ||
-        amount <= 0 ||
-        !VALID_TYPES.has(type) ||
-        !VALID_CATEGORIES.has(category) ||
-        !VALID_METHODS.has(paymentMethod)
-      ) {
-        continue;
-      }
-
-      const txHash = computeTxHash(date, amount, description);
-      const insertResult = insertStmt.run(
-        userId,
-        accountId,
-        date,
-        description,
-        Number(amount.toFixed(2)),
-        type,
-        category,
-        paymentMethod,
-        syncType,
-        txHash
-      );
-
-      if (insertResult.changes > 0) {
-        importedCount += 1;
-        if (type === 'Expense') {
-          affectedMonths.add(date.slice(0, 7));
-        }
-      } else {
-        skippedDuplicates += 1;
-      }
-    }
-
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to save imported transactions.',
-    });
-    return;
+    expenseRows = db
+      .prepare(
+        `SELECT substr(expense_date, 1, 7) AS label, ROUND(SUM(amount), 2) AS total
+         FROM EXPENSES WHERE user_id = ?
+         GROUP BY substr(expense_date, 1, 7) ORDER BY label ASC LIMIT 12`
+      )
+      .all(userId) as Array<{ label: string; total: number }>;
   }
 
-  for (const month of affectedMonths) {
-    evaluateBudgetAlerts(userId, month);
+  const seriesMap = new Map<string, { label: string; income: number; expenses: number }>();
+  for (const r of incomeRows) {
+    seriesMap.set(r.label, { label: r.label, income: r.total, expenses: 0 });
   }
+  for (const r of expenseRows) {
+    const entry = seriesMap.get(r.label) ?? { label: r.label, income: 0, expenses: 0 };
+    entry.expenses = r.total;
+    seriesMap.set(r.label, entry);
+  }
+  const series = Array.from(seriesMap.values()).sort((a, b) => a.label.localeCompare(b.label));
 
-  createNotification(
-    userId,
-    `${syncType} Statement Imported`,
-    `Imported ${importedCount} transactions for ${bankName} (${maskedNumber})${skippedDuplicates > 0 ? ` · ${skippedDuplicates} duplicates skipped` : ''}.`,
-    'success'
-  );
+  const byCategory = db
+    .prepare(
+      `SELECT category, COUNT(*) AS count, ROUND(SUM(amount), 2) AS total
+       FROM EXPENSES WHERE user_id = ? GROUP BY category ORDER BY total DESC`
+    )
+    .all(userId);
+
+  const byPaymentMethod = db
+    .prepare(
+      `SELECT payment_method, COUNT(*) AS count, ROUND(SUM(amount), 2) AS total
+       FROM EXPENSES WHERE user_id = ? GROUP BY payment_method ORDER BY total DESC`
+    )
+    .all(userId);
+
+  const byIncomeSource = db
+    .prepare(
+      `SELECT source, COUNT(*) AS count, ROUND(SUM(amount), 2) AS total
+       FROM INCOMES WHERE user_id = ? GROUP BY source ORDER BY total DESC`
+    )
+    .all(userId);
+
+  const totalIncRow = db
+    .prepare('SELECT COALESCE(SUM(amount), 0) AS total_income FROM INCOMES WHERE user_id = ?')
+    .get(userId) as { total_income: number };
+  const totalExpRow = db
+    .prepare('SELECT COALESCE(SUM(amount), 0) AS total_expenses FROM EXPENSES WHERE user_id = ?')
+    .get(userId) as { total_expenses: number };
 
   res.json({
-    imported_count: importedCount,
-    skipped_duplicates: skippedDuplicates,
+    granularity,
+    month_year: monthYear,
+    series,
+    by_category: byCategory,
+    by_payment_method: byPaymentMethod,
+    by_income_source: byIncomeSource,
+    overall: {
+      total_income: totalIncRow.total_income,
+      total_expenses: totalExpRow.total_expenses,
+    },
   });
 });
 
-// --- Linked Bank Accounts & Revocation ---
-
-app.get('/api/accounts', requireAuth, (req: AuthenticatedRequest, res) => {
-  const accounts = db
-    .prepare('SELECT * FROM bank_accounts WHERE user_id = ? ORDER BY created_at DESC')
-    .all(req.userId!);
-  res.json({ accounts });
-});
-
-app.post('/api/aa/revoke/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const userId = req.userId!;
-  const accountId = Number(req.params.id);
-  const account = db
-    .prepare('SELECT * FROM bank_accounts WHERE id = ? AND user_id = ?')
-    .get(accountId, userId) as { id: number; bank_name: string; masked_number: string } | undefined;
-
-  if (!account) {
-    res.status(404).json({ error: 'Bank account not found.' });
-    return;
-  }
-
-  db.prepare(
-    `UPDATE bank_accounts SET consent_status = 'REVOKED' WHERE id = ? AND user_id = ?`
-  ).run(accountId, userId);
-
-  createNotification(
-    userId,
-    'Bank Sync Disconnected',
-    `Account Aggregator consent revoked for ${account.bank_name} (${account.masked_number}). Existing records remain intact.`,
-    'info'
-  );
-
-  res.json({ revoked: true });
-});
-
-app.delete('/api/accounts/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const userId = req.userId!;
-  const accountId = Number(req.params.id);
-  const account = db
-    .prepare('SELECT bank_name, masked_number FROM bank_accounts WHERE id = ? AND user_id = ?')
-    .get(accountId, userId) as { bank_name: string; masked_number: string } | undefined;
-
-  if (!account) {
-    res.status(404).json({ error: 'Linked bank account was already removed.' });
-    return;
-  }
-
-  db.prepare('DELETE FROM bank_accounts WHERE id = ? AND user_id = ?').run(accountId, userId);
-  createNotification(
-    userId,
-    'Bank Account Removed',
-    `Disconnected ${account.bank_name} (${account.masked_number}) from SpendWise.`,
-    'info'
-  );
-  res.json({ deleted: true });
-});
-
-// --- Budgets ---
+// --- Budgets (Future Scope Extension) ---
 
 app.get('/api/budgets', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
@@ -774,14 +1061,14 @@ app.get('/api/budgets', requireAuth, (req: AuthenticatedRequest, res) => {
 
   const budget =
     db
-      .prepare('SELECT * FROM budgets WHERE user_id = ? AND month_year = ?')
+      .prepare('SELECT * FROM BUDGETS WHERE user_id = ? AND month_year = ?')
       .get(userId, monthYear) ?? null;
 
   const spendRow = db
     .prepare(
       `SELECT COALESCE(SUM(amount), 0) AS spent
-       FROM transactions
-       WHERE user_id = ? AND type = 'Expense' AND substr(date, 1, 7) = ?`
+       FROM EXPENSES
+       WHERE user_id = ? AND substr(expense_date, 1, 7) = ?`
     )
     .get(userId, monthYear) as { spent: number };
 
@@ -789,11 +1076,11 @@ app.get('/api/budgets', requireAuth, (req: AuthenticatedRequest, res) => {
     .prepare(
       `SELECT b.*,
         COALESCE((
-          SELECT SUM(t.amount)
-          FROM transactions t
-          WHERE t.user_id = b.user_id AND t.type = 'Expense' AND substr(t.date, 1, 7) = b.month_year
+          SELECT SUM(e.amount)
+          FROM EXPENSES e
+          WHERE e.user_id = b.user_id AND substr(e.expense_date, 1, 7) = b.month_year
         ), 0) AS spent_amount
-       FROM budgets b
+       FROM BUDGETS b
        WHERE b.user_id = ?
        ORDER BY b.month_year DESC`
     )
@@ -802,8 +1089,8 @@ app.get('/api/budgets', requireAuth, (req: AuthenticatedRequest, res) => {
   const categoryBreakdown = db
     .prepare(
       `SELECT category, ROUND(SUM(amount), 2) AS total
-       FROM transactions
-       WHERE user_id = ? AND type = 'Expense' AND substr(date, 1, 7) = ?
+       FROM EXPENSES
+       WHERE user_id = ? AND substr(expense_date, 1, 7) = ?
        GROUP BY category
        ORDER BY total DESC`
     )
@@ -833,7 +1120,7 @@ app.post('/api/budgets', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 
   db.prepare(
-    `INSERT INTO budgets (user_id, month_year, limit_amount)
+    `INSERT INTO BUDGETS (user_id, month_year, limit_amount)
      VALUES (?, ?, ?)
      ON CONFLICT(user_id, month_year)
      DO UPDATE SET limit_amount = excluded.limit_amount, updated_at = datetime('now')`
@@ -848,194 +1135,498 @@ app.post('/api/budgets', requireAuth, (req: AuthenticatedRequest, res) => {
   );
 
   const saved = db
-    .prepare('SELECT * FROM budgets WHERE user_id = ? AND month_year = ?')
+    .prepare('SELECT * FROM BUDGETS WHERE user_id = ? AND month_year = ?')
     .get(userId, monthYear);
   res.json({ budget: saved });
-});
-
-// --- Reports & Analytics ---
-
-app.get('/api/reports', requireAuth, (req: AuthenticatedRequest, res) => {
-  const userId = req.userId!;
-  const granularity = String(req.query.granularity ?? 'monthly');
-  const now = new Date();
-  const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const monthYear = /^\d{4}-\d{2}$/.test(String(req.query.month ?? ''))
-    ? String(req.query.month)
-    : defaultMonth;
-
-  let seriesQuery = '';
-  let seriesParams: Array<string | number> = [userId];
-
-  if (granularity === 'daily') {
-    seriesQuery = `
-      SELECT date AS label,
-        ROUND(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 2) AS income,
-        ROUND(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 2) AS expenses
-      FROM transactions
-      WHERE user_id = ? AND substr(date, 1, 7) = ?
-      GROUP BY date
-      ORDER BY date ASC
-    `;
-    seriesParams = [userId, monthYear];
-  } else if (granularity === 'weekly') {
-    seriesQuery = `
-      SELECT strftime('%Y-W%W', date) AS label,
-        ROUND(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 2) AS income,
-        ROUND(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 2) AS expenses
-      FROM transactions
-      WHERE user_id = ?
-      GROUP BY strftime('%Y-W%W', date)
-      ORDER BY label ASC
-      LIMIT 12
-    `;
-  } else if (granularity === 'yearly') {
-    seriesQuery = `
-      SELECT substr(date, 1, 4) AS label,
-        ROUND(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 2) AS income,
-        ROUND(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 2) AS expenses
-      FROM transactions
-      WHERE user_id = ?
-      GROUP BY substr(date, 1, 4)
-      ORDER BY label ASC
-    `;
-  } else {
-    seriesQuery = `
-      SELECT substr(date, 1, 7) AS label,
-        ROUND(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 2) AS income,
-        ROUND(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 2) AS expenses
-      FROM transactions
-      WHERE user_id = ?
-      GROUP BY substr(date, 1, 7)
-      ORDER BY label ASC
-      LIMIT 12
-    `;
-  }
-
-  const series = db.prepare(seriesQuery).all(...seriesParams);
-
-  const byCategory = db
-    .prepare(
-      `SELECT category, COUNT(*) AS count, ROUND(SUM(amount), 2) AS total
-       FROM transactions
-       WHERE user_id = ? AND type = 'Expense'
-       GROUP BY category
-       ORDER BY total DESC`
-    )
-    .all(userId);
-
-  const byPaymentMethod = db
-    .prepare(
-      `SELECT payment_method, COUNT(*) AS count, ROUND(SUM(amount), 2) AS total
-       FROM transactions
-       WHERE user_id = ? AND type = 'Expense'
-       GROUP BY payment_method
-       ORDER BY total DESC`
-    )
-    .all(userId);
-
-  const byIncomeSource = db
-    .prepare(
-      `SELECT category, COUNT(*) AS count, ROUND(SUM(amount), 2) AS total
-       FROM transactions
-       WHERE user_id = ? AND type = 'Income'
-       GROUP BY category
-       ORDER BY total DESC`
-    )
-    .all(userId);
-
-  const overall = db
-    .prepare(
-      `SELECT
-        COALESCE(SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END), 0) AS total_income,
-        COALESCE(SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END), 0) AS total_expenses
-       FROM transactions
-       WHERE user_id = ?`
-    )
-    .get(userId) as { total_income: number; total_expenses: number };
-
-  res.json({
-    granularity,
-    month_year: monthYear,
-    series,
-    by_category: byCategory,
-    by_payment_method: byPaymentMethod,
-    by_income_source: byIncomeSource,
-    overall,
-  });
 });
 
 // --- Notifications ---
 
 app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
   const notifications = db
-    .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50')
+    .prepare('SELECT * FROM NOTIFICATIONS WHERE user_id = ? ORDER BY id DESC LIMIT 50')
     .all(req.userId!);
   res.json({ notifications });
 });
 
 app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.userId!);
+  db.prepare('UPDATE NOTIFICATIONS SET is_read = 1 WHERE user_id = ?').run(req.userId!);
   res.json({ ok: true });
 });
 
 app.post('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
   const notifId = Number(req.params.id);
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(
+  db.prepare('UPDATE NOTIFICATIONS SET is_read = 1 WHERE id = ? AND user_id = ?').run(
     notifId,
     req.userId!
   );
   res.json({ ok: true });
 });
 
-// --- Profile & Settings ---
+// --- Profile (2-Step Gmail OTP Verification), Password, Active Sessions & SQLite Backup Export ---
 
-app.put('/api/settings/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/settings/profile/request-otp', requireAuth, async (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
-  const name = String(req.body?.name ?? '').trim();
-  if (!name || name.length < 2) {
-    res.status(400).json({ error: 'Name must be at least 2 characters.' });
+  const rateKey = `prof_otp:${userId}`;
+  const limit = checkAuthRateLimit(rateKey);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Too many verification requests. Try again in ${limit.retryAfterSec}s.` });
     return;
   }
 
-  db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, userId);
-  const user = db
-    .prepare('SELECT id, name, email, currency, created_at FROM users WHERE id = ?')
-    .get(userId);
+  const name = String(req.body?.name ?? '').trim();
+  const requestedEmail = normalizeEmailAddress(String(req.body?.email ?? ''));
+  const gmailAccessToken =
+    typeof req.body?.gmail_access_token === 'string' ? req.body.gmail_access_token : undefined;
+
+  if (!name || name.length < 2 || name.length > 80) {
+    res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+    return;
+  }
+
+  const currentUser = db
+    .prepare('SELECT email, auth_provider FROM USERS WHERE id = ?')
+    .get(userId) as { email: string; auth_provider: string } | undefined;
+
+  if (!currentUser) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+
+  const targetEmail =
+    currentUser.auth_provider === 'google'
+      ? currentUser.email
+      : requestedEmail ?? currentUser.email;
+
+  if (!targetEmail) {
+    res.status(400).json({ error: 'Please enter a valid Gmail or email address.' });
+    return;
+  }
+
+  if (targetEmail !== currentUser.email) {
+    const taken = db
+      .prepare('SELECT id FROM USERS WHERE email = ? AND id != ?')
+      .get(targetEmail, userId);
+    if (taken) {
+      res.status(409).json({ error: 'Another account already uses this email address.' });
+      return;
+    }
+  }
+
+  const challenge = await createOtpChallenge({
+    userId,
+    purpose: 'profile_update',
+    targetEmail,
+    gmailAccessToken,
+    payload: {
+      name,
+      email: targetEmail,
+    },
+  });
+
+  res.json({
+    requires_otp: true,
+    purpose: 'profile_update',
+    ...challenge,
+  });
+});
+
+app.post('/api/settings/profile/verify-otp', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const challengeToken = String(req.body?.challenge_token ?? '').trim();
+  const otp = String(req.body?.otp ?? '').trim();
+
+  if (!challengeToken || !otp) {
+    res.status(400).json({ error: 'Verification token and 6-digit OTP are required.' });
+    return;
+  }
+
+  const verified = verifyOtpChallenge({
+    challengeToken,
+    otp,
+    allowedPurposes: ['profile_update'],
+    expectedUserId: userId,
+    rateKey: `prof_verify:${userId}`,
+  });
+
+  if (!verified.ok) {
+    res.status(verified.status).json({ error: verified.error });
+    return;
+  }
+
+  const name = String(verified.payload.name ?? '').trim();
+  const nextEmail = normalizeEmailAddress(String(verified.payload.email ?? ''));
+
+  if (!name || !nextEmail) {
+    res.status(400).json({ error: 'Pending profile verification details are invalid.' });
+    return;
+  }
+
+  const currentUser = db
+    .prepare('SELECT email, auth_provider FROM USERS WHERE id = ?')
+    .get(userId) as { email: string; auth_provider: string } | undefined;
+
+  if (!currentUser) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+
+  const finalEmail = currentUser.auth_provider === 'google' ? currentUser.email : nextEmail;
+
+  db.prepare(
+    `UPDATE USERS
+     SET name = ?,
+         email = ?,
+         email_verified = 1
+     WHERE id = ?`
+  ).run(name, finalEmail, userId);
+
+  createNotification(
+    userId,
+    'Profile Verified & Updated',
+    `Updated profile (${name}, ${finalEmail}) via Gmail OTP verification.`,
+    'success'
+  );
+
+  const user = getPublicUserById(userId);
+  res.json({ user });
+});
+
+app.post('/api/settings/google-sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const accessToken = String(req.body?.access_token ?? '').replace(/[\r\n]/g, '').trim();
+  if (!accessToken) {
+    res.status(400).json({ error: 'Google access token is required to fetch Google details.' });
+    return;
+  }
+
+  const currentUser = db
+    .prepare('SELECT email FROM USERS WHERE id = ?')
+    .get(userId) as { email: string } | undefined;
+
+  if (!currentUser) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+
+  const fetched = await fetchGoogleProfileDetails(accessToken);
+  if (!fetched.ok) {
+    res.status(fetched.status).json({ error: fetched.error });
+    return;
+  }
+
+  if (fetched.email !== currentUser.email) {
+    res.status(403).json({
+      error: `Selected Google account (${fetched.email}) does not match your signed-in account (${currentUser.email}).`,
+    });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE USERS
+     SET name = ?,
+         email_verified = 1,
+         avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
+         given_name = CASE WHEN ? != '' THEN ? ELSE given_name END,
+         family_name = CASE WHEN ? != '' THEN ? ELSE family_name END,
+         google_sub = CASE WHEN ? != '' THEN ? ELSE google_sub END,
+         last_google_sync = datetime('now')
+     WHERE id = ?`
+  ).run(
+    fetched.name,
+    fetched.avatar_url,
+    fetched.avatar_url,
+    fetched.given_name,
+    fetched.given_name,
+    fetched.family_name,
+    fetched.family_name,
+    fetched.google_sub,
+    fetched.google_sub,
+    userId
+  );
+
+  createNotification(
+    userId,
+    'Google Profile Synced',
+    `Fetched latest name and profile photo from Google (${fetched.email}).`,
+    'success'
+  );
+
+  const user = getPublicUserById(userId);
+  res.json({ user });
+});
+
+app.patch('/api/settings/phone', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const rawPhone = String(req.body?.phone ?? '').trim();
+
+  if (rawPhone) {
+    const cleaned = rawPhone.replace(/[\s()-]/g, '');
+    if (!/^\+?[0-9]{7,15}$/.test(cleaned)) {
+      res.status(400).json({
+        error: 'Please enter a valid contact phone number (7 to 15 digits, optional + prefix).',
+      });
+      return;
+    }
+    if (rawPhone.length > 24) {
+      res.status(400).json({ error: 'Contact phone number is too long.' });
+      return;
+    }
+  }
+
+  db.prepare('UPDATE USERS SET phone = ? WHERE id = ?').run(rawPhone, userId);
+  const user = getPublicUserById(userId);
+  res.json({ user });
+});
+
+app.post('/api/settings/profile/resend-otp', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const challengeToken = String(req.body?.challenge_token ?? '').trim();
+  const gmailAccessToken =
+    typeof req.body?.gmail_access_token === 'string' ? req.body.gmail_access_token : undefined;
+  if (!challengeToken) {
+    res.status(400).json({ error: 'Verification token is required.' });
+    return;
+  }
+
+  const resent = await resendOtpChallenge(challengeToken, req.userId!, gmailAccessToken);
+  if (!resent.ok) {
+    res.status(resent.status).json({ error: resent.error });
+    return;
+  }
+  res.json(resent);
+});
+
+app.post('/api/settings/2fa/request-otp', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const enable = Boolean(req.body?.enable);
+  const gmailAccessToken =
+    typeof req.body?.gmail_access_token === 'string' ? req.body.gmail_access_token : undefined;
+  const row = db
+    .prepare('SELECT email, email_verified FROM USERS WHERE id = ?')
+    .get(userId) as { email: string; email_verified: number } | undefined;
+
+  if (!row || !row.email) {
+    res.status(400).json({
+      error: 'A valid Gmail or email address is required before changing 2-Step Verification.',
+    });
+    return;
+  }
+
+  const challenge = await createOtpChallenge({
+    userId,
+    purpose: 'toggle_2fa',
+    targetEmail: row.email,
+    gmailAccessToken,
+    payload: { enable },
+  });
+
+  res.json({
+    requires_otp: true,
+    purpose: 'toggle_2fa',
+    ...challenge,
+  });
+});
+
+app.post('/api/settings/2fa/verify-otp', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const challengeToken = String(req.body?.challenge_token ?? '').trim();
+  const otp = String(req.body?.otp ?? '').trim();
+
+  if (!challengeToken || !otp) {
+    res.status(400).json({ error: 'Verification token and 6-digit OTP are required.' });
+    return;
+  }
+
+  const verified = verifyOtpChallenge({
+    challengeToken,
+    otp,
+    allowedPurposes: ['toggle_2fa'],
+    expectedUserId: userId,
+    rateKey: `tfa_verify:${userId}`,
+  });
+
+  if (!verified.ok) {
+    res.status(verified.status).json({ error: verified.error });
+    return;
+  }
+
+  const nextState = verified.payload.enable ? 1 : 0;
+  db.prepare('UPDATE USERS SET two_factor_enabled = ?, email_verified = 1 WHERE id = ?').run(
+    nextState,
+    userId
+  );
+
+  createNotification(
+    userId,
+    nextState ? '2-Step Gmail Verification Enabled' : '2-Step Gmail Verification Disabled',
+    nextState
+      ? 'Sign-in now requires password plus a 6-digit OTP sent to your verified Gmail address.'
+      : '2-Step Gmail OTP verification on password sign-in was turned off.',
+    'info'
+  );
+
+  const user = getPublicUserById(userId);
   res.json({ user });
 });
 
 app.put('/api/settings/password', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.userId!;
+  const rateKey = `pw:${userId}`;
+  const limit = checkAuthRateLimit(rateKey);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Too many password attempts. Try again in ${limit.retryAfterSec}s.` });
+    return;
+  }
+
   const currentPassword = String(req.body?.current_password ?? '');
   const newPassword = String(req.body?.new_password ?? '');
 
-  if (newPassword.length < 6) {
-    res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  const pwErr = validatePasswordStrength(newPassword);
+  if (pwErr) {
+    res.status(400).json({ error: pwErr });
     return;
   }
 
   const row = db
-    .prepare('SELECT password_hash FROM users WHERE id = ?')
-    .get(userId) as { password_hash: string };
+    .prepare('SELECT email, password FROM USERS WHERE id = ?')
+    .get(userId) as { email: string; password: string };
 
-  if (!verifyPassword(currentPassword, row.password_hash)) {
+  if (!verifyPassword(currentPassword, row.password)) {
+    recordAuthFailure(rateKey);
     res.status(401).json({ error: 'Current password is incorrect.' });
     return;
   }
 
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+  clearAuthFailures(rateKey);
+  db.prepare('UPDATE USERS SET password = ? WHERE id = ?').run(
     hashPassword(newPassword),
     userId
   );
+  revokeAllUserSessions(userId);
+  const newToken = createSessionToken(
+    userId,
+    row.email,
+    String(req.headers['user-agent'] ?? '')
+  );
+
   createNotification(
     userId,
     'Password Updated',
-    'Your SpendWise account password was changed successfully.',
+    'Your SpendWise password was changed and all other sessions were signed out.',
     'info'
   );
-  res.json({ ok: true });
+  res.json({ ok: true, token: newToken });
 });
+
+app.get('/api/settings/sessions', requireAuth, (req: AuthenticatedRequest, res) => {
+  const sessions = listActiveSessions(req.userId!).map((s) => ({
+    id: s.id,
+    user_agent: s.user_agent || 'Web browser session',
+    created_at: s.created_at,
+    expires_at: s.expires_at,
+    is_current: s.jti === req.sessionJti,
+  }));
+  res.json({ sessions });
+});
+
+app.delete('/api/settings/account', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const password = String(req.body?.password ?? '');
+  const confirmText = String(req.body?.confirm_text ?? '').trim();
+  const row = db
+    .prepare('SELECT email, password, auth_provider FROM USERS WHERE id = ?')
+    .get(userId) as { email: string; password: string; auth_provider: string } | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  if (row.email === 'demo@spendwise.in') {
+    res.status(400).json({ error: 'The shared demo account cannot be deleted.' });
+    return;
+  }
+  if (row.auth_provider === 'google') {
+    if (confirmText !== 'DELETE') {
+      res.status(400).json({ error: 'Please type DELETE to confirm removing your account.' });
+      return;
+    }
+  } else if (!verifyPassword(password, row.password)) {
+    res.status(401).json({ error: 'Password confirmation is incorrect.' });
+    return;
+  }
+
+  revokeAllUserSessions(userId);
+  db.prepare('DELETE FROM USERS WHERE id = ?').run(userId);
+  res.json({ deleted: true });
+});
+
+app.get('/api/backup', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.userId!;
+  const user = db
+    .prepare(`SELECT ${PUBLIC_USER_SELECT} FROM USERS WHERE id = ?`)
+    .get(userId);
+  const incomes = db
+    .prepare('SELECT id, source, amount, income_date, created_at FROM INCOMES WHERE user_id = ?')
+    .all(userId);
+  const expenses = db
+    .prepare(
+      'SELECT id, title, amount, category, payment_method, expense_date, created_at FROM EXPENSES WHERE user_id = ?'
+    )
+    .all(userId);
+  const budgets = db
+    .prepare('SELECT id, month_year, limit_amount, created_at FROM BUDGETS WHERE user_id = ?')
+    .all(userId);
+
+  const payload = {
+    exported_at: new Date().toISOString(),
+    database_engine: 'SQLite',
+    schema: ['USERS', 'INCOMES', 'EXPENSES', 'BUDGETS'],
+    user,
+    incomes,
+    expenses,
+    budgets,
+  };
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="spendwise-backup-${new Date().toISOString().slice(0, 10)}.json"`
+  );
+  res.send(JSON.stringify(payload, null, 2));
+});
+
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const isSyntaxJsonError =
+      err instanceof SyntaxError &&
+      'status' in err &&
+      err.status === 400 &&
+      'body' in err;
+    if (isSyntaxJsonError) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    console.error('Unhandled server error:', err);
+    if (req.path.startsWith('/api')) {
+      res.status(500).json({ error: 'Unexpected server error. Please try again.' });
+      return;
+    }
+    next(err);
+  }
+);
 
 // --- Server Boot & Vite Middleware ---
 

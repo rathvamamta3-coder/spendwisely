@@ -1,31 +1,27 @@
-export type TransactionType = 'Income' | 'Expense';
-
-export type TransactionSource = 'Manual' | 'CSV' | 'AA';
+export type Language = 'en' | 'hi';
 
 export type ExpenseCategory =
   | 'Food'
   | 'Shopping'
-  | 'Travel'
+  | 'Transportation'
   | 'Education'
+  | 'Entertainment'
   | 'Bills'
   | 'Healthcare'
-  | 'Entertainment'
   | 'Other';
 
-export type IncomeCategory =
+export type IncomeSource =
   | 'Salary'
-  | 'Business'
+  | 'Allowance'
   | 'Freelancing'
+  | 'Business'
   | 'Investments'
   | 'Other';
-
-export type TransactionCategory = ExpenseCategory | IncomeCategory;
 
 export type PaymentMethod =
   | 'Google Pay'
   | 'PhonePe'
   | 'Paytm'
-  | 'PayPal'
   | 'Cash'
   | 'Debit Card'
   | 'Credit Card'
@@ -37,36 +33,47 @@ export interface User {
   id: number;
   name: string;
   email: string;
-  currency: string;
+  email_verified: number;
+  auth_provider: 'password' | 'google';
+  avatar_url: string;
+  given_name: string;
+  family_name: string;
+  google_sub: string;
+  last_google_sync: string;
+  phone: string;
+  two_factor_enabled: number;
   created_at: string;
 }
 
-export interface BankAccount {
-  id: number;
-  user_id: number;
-  bank_name: string;
-  masked_number: string;
-  sync_type: 'CSV' | 'AA';
-  consent_status: 'ACTIVE' | 'PENDING' | 'REVOKED';
-  consent_handle: string | null;
-  last_synced_at: string | null;
-  created_at: string;
+export interface OtpChallengeResponse {
+  requires_otp: boolean;
+  purpose?: 'register_verify' | 'login_2fa' | 'profile_update' | 'toggle_2fa';
+  challenge_token?: string;
+  masked_email?: string;
+  expires_in_sec?: number;
+  delivery_mode?: 'gmail_api' | 'smtp' | 'preview';
+  preview_otp?: string;
+  token?: string;
+  user?: User;
 }
 
-export interface Transaction {
+export interface IncomeRecord {
   id: number;
   user_id: number;
-  account_id: number | null;
-  bank_name?: string | null;
-  masked_number?: string | null;
-  date: string;
-  description: string;
+  source: string;
   amount: number;
-  type: TransactionType;
-  category: TransactionCategory;
+  income_date: string;
+  created_at: string;
+}
+
+export interface ExpenseRecord {
+  id: number;
+  user_id: number;
+  title: string;
+  amount: number;
+  category: ExpenseCategory;
   payment_method: PaymentMethod;
-  source: TransactionSource;
-  tx_hash: string | null;
+  expense_date: string;
   created_at: string;
 }
 
@@ -89,19 +96,6 @@ export interface NotificationItem {
   created_at: string;
 }
 
-export interface ParsedPreviewRow {
-  temp_id: string;
-  date: string;
-  description: string;
-  amount: number;
-  type: TransactionType;
-  category: TransactionCategory;
-  payment_method: PaymentMethod;
-  tx_hash: string;
-  isDuplicate: boolean;
-  isLikelySalary: boolean;
-}
-
 export interface DashboardSummary {
   month_year: string;
   total_income: number;
@@ -115,6 +109,15 @@ export interface DashboardSummary {
   category_breakdown: Array<{ category: string; total: number }>;
   payment_method_breakdown: Array<{ payment_method: string; total: number }>;
   monthly_trend: Array<{ month: string; income: number; expenses: number }>;
-  recent_transactions: Transaction[];
+  recent_incomes: IncomeRecord[];
+  recent_expenses: ExpenseRecord[];
   unread_notifications: number;
+}
+
+export interface SessionInfo {
+  id: number;
+  user_agent: string;
+  created_at: string;
+  expires_at: number;
+  is_current: boolean;
 }

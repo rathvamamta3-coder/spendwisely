@@ -1,10 +1,13 @@
 import type {
-  BankAccount,
   Budget,
   DashboardSummary,
+  ExpenseCategory,
+  ExpenseRecord,
+  IncomeRecord,
   NotificationItem,
-  ParsedPreviewRow,
-  Transaction,
+  OtpChallengeResponse,
+  PaymentMethod,
+  SessionInfo,
   User,
 } from '../types';
 
@@ -39,7 +42,12 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const data = contentType.includes('application/json') ? await res.json() : await res.text();
 
   if (!res.ok) {
-    if (res.status === 401 && hadToken) {
+    const isSessionInvalid =
+      typeof data === 'object' &&
+      data !== null &&
+      'code' in data &&
+      (data as { code?: unknown }).code === 'SESSION_INVALID';
+    if (res.status === 401 && hadToken && isSessionInvalid) {
       authToken = null;
       onUnauthorizedHandler?.();
     }
@@ -82,130 +90,130 @@ export function formatDateShort(isoDate: string): string {
 }
 
 export const api = {
-  register: (payload: { name: string; email: string; password: string }) =>
-    apiFetch<{ token: string; user: User }>('/api/auth/register', {
+  register: (payload: {
+    name: string;
+    email: string;
+    password: string;
+    enable_2fa: boolean;
+    gmail_access_token?: string | null;
+  }) =>
+    apiFetch<OtpChallengeResponse>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  login: (payload: { email: string; password: string }) =>
-    apiFetch<{ token: string; user: User }>('/api/auth/login', {
+  googleLogin: (access_token: string) =>
+    apiFetch<{ requires_otp: boolean; token: string; user: User }>('/api/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ access_token }),
+    }),
+
+  syncGoogleProfile: (access_token: string) =>
+    apiFetch<{ user: User }>('/api/settings/google-sync', {
+      method: 'POST',
+      body: JSON.stringify({ access_token }),
+    }),
+
+  login: (payload: { email: string; password: string; gmail_access_token?: string | null }) =>
+    apiFetch<OtpChallengeResponse>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  demoLogin: () =>
-    apiFetch<{ token: string; user: User }>('/api/auth/demo', {
+  verifyAuthOtp: (payload: { challenge_token: string; otp: string }) =>
+    apiFetch<{ token: string; user: User }>('/api/auth/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  resendAuthOtp: (challenge_token: string, gmail_access_token?: string | null) =>
+    apiFetch<OtpChallengeResponse>('/api/auth/resend-otp', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_token, gmail_access_token }),
+    }),
+
+  logout: () =>
+    apiFetch<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+
+  logoutAll: () =>
+    apiFetch<{ ok: boolean }>('/api/auth/logout-all', {
       method: 'POST',
     }),
 
   getDashboard: (month: string) =>
     apiFetch<DashboardSummary>(`/api/dashboard?month=${encodeURIComponent(month)}`),
 
-  getTransactions: (params: Record<string, string>) => {
+  getIncomes: (params: Record<string, string>) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
       if (v) qs.set(k, v);
     }
     const query = qs.toString();
-    return apiFetch<{ transactions: Transaction[] }>(
-      `/api/transactions${query ? `?${query}` : ''}`
-    );
+    return apiFetch<{ incomes: IncomeRecord[] }>(`/api/incomes${query ? `?${query}` : ''}`);
   },
 
-  createTransaction: (payload: {
-    date: string;
-    description: string;
-    amount: number;
-    type: 'Income' | 'Expense';
-    category: string;
-    payment_method: string;
-  }) =>
-    apiFetch<{ transaction: Transaction }>('/api/transactions', {
+  createIncome: (payload: { source: string; amount: number; income_date: string }) =>
+    apiFetch<{ income: IncomeRecord }>('/api/incomes', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  updateTransaction: (
+  updateIncome: (
     id: number,
-    payload: {
-      date: string;
-      description: string;
-      amount: number;
-      type: 'Income' | 'Expense';
-      category: string;
-      payment_method: string;
-    }
+    payload: { source: string; amount: number; income_date: string }
   ) =>
-    apiFetch<{ transaction: Transaction }>(`/api/transactions/${id}`, {
+    apiFetch<{ income: IncomeRecord }>(`/api/incomes/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
 
-  deleteTransaction: (id: number) =>
-    apiFetch<{ deleted: boolean }>(`/api/transactions/${id}`, {
+  deleteIncome: (id: number) =>
+    apiFetch<{ deleted: boolean }>(`/api/incomes/${id}`, {
       method: 'DELETE',
     }),
 
-  previewCsvImport: (formData: FormData) =>
-    apiFetch<{
-      bank_name: string;
-      masked_number: string;
-      sync_type: 'CSV';
-      rows: ParsedPreviewRow[];
-    }>('/api/import/csv-preview', {
-      method: 'POST',
-      body: formData,
-    }),
+  getExpenses: (params: Record<string, string>) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v) qs.set(k, v);
+    }
+    const query = qs.toString();
+    return apiFetch<{ expenses: ExpenseRecord[] }>(`/api/expenses${query ? `?${query}` : ''}`);
+  },
 
-  initiateAA: (payload: { bank_name: string; last4: string; mobile: string }) =>
-    apiFetch<{
-      consent_handle: string;
-      bank_name: string;
-      masked_number: string;
-      mode: string;
-      consent_window_days: number;
-    }>('/api/aa/initiate', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  fetchAA: (payload: {
-    bank_name: string;
-    last4: string;
-    otp: string;
-    consent_handle: string;
+  createExpense: (payload: {
+    title: string;
+    amount: number;
+    category: ExpenseCategory;
+    payment_method: PaymentMethod;
+    expense_date: string;
   }) =>
-    apiFetch<{
-      bank_name: string;
-      masked_number: string;
-      sync_type: 'AA';
-      consent_handle: string;
-      rows: ParsedPreviewRow[];
-    }>('/api/aa/fetch', {
+    apiFetch<{ expense: ExpenseRecord }>('/api/expenses', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  confirmImport: (payload: {
-    bank_name: string;
-    masked_number: string;
-    sync_type: 'CSV' | 'AA';
-    consent_handle?: string | null;
-    rows: ParsedPreviewRow[];
-  }) =>
-    apiFetch<{ imported_count: number; skipped_duplicates: number }>('/api/import/confirm', {
-      method: 'POST',
+  updateExpense: (
+    id: number,
+    payload: {
+      title: string;
+      amount: number;
+      category: ExpenseCategory;
+      payment_method: PaymentMethod;
+      expense_date: string;
+    }
+  ) =>
+    apiFetch<{ expense: ExpenseRecord }>(`/api/expenses/${id}`, {
+      method: 'PUT',
       body: JSON.stringify(payload),
     }),
 
-  getAccounts: () => apiFetch<{ accounts: BankAccount[] }>('/api/accounts'),
-
-  revokeAccount: (id: number) =>
-    apiFetch<{ revoked: boolean }>(`/api/aa/revoke/${id}`, { method: 'POST' }),
-
-  deleteAccount: (id: number) =>
-    apiFetch<{ deleted: boolean }>(`/api/accounts/${id}`, { method: 'DELETE' }),
+  deleteExpense: (id: number) =>
+    apiFetch<{ deleted: boolean }>(`/api/expenses/${id}`, {
+      method: 'DELETE',
+    }),
 
   getBudgets: (month: string) =>
     apiFetch<{
@@ -229,7 +237,7 @@ export const api = {
       series: Array<{ label: string; income: number; expenses: number }>;
       by_category: Array<{ category: string; count: number; total: number }>;
       by_payment_method: Array<{ payment_method: string; count: number; total: number }>;
-      by_income_source: Array<{ category: string; count: number; total: number }>;
+      by_income_source: Array<{ source: string; count: number; total: number }>;
       overall: { total_income: number; total_expenses: number };
     }>(`/api/reports?granularity=${encodeURIComponent(granularity)}&month=${encodeURIComponent(month)}`),
 
@@ -241,15 +249,76 @@ export const api = {
   markAllNotificationsRead: () =>
     apiFetch<{ ok: boolean }>('/api/notifications/read-all', { method: 'POST' }),
 
-  updateProfile: (name: string) =>
-    apiFetch<{ user: User }>('/api/settings/profile', {
-      method: 'PUT',
-      body: JSON.stringify({ name }),
+  requestProfileOtp: (payload: {
+    name: string;
+    email: string;
+    gmail_access_token?: string | null;
+  }) =>
+    apiFetch<OtpChallengeResponse>('/api/settings/profile/request-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
-  updatePassword: (current_password: string, new_password: string) =>
-    apiFetch<{ ok: boolean }>('/api/settings/password', {
+  verifyProfileOtp: (payload: { challenge_token: string; otp: string }) =>
+    apiFetch<{ user: User }>('/api/settings/profile/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateContactPhone: (phone: string) =>
+    apiFetch<{ user: User }>('/api/settings/phone', {
+      method: 'PATCH',
+      body: JSON.stringify({ phone }),
+    }),
+
+  resendSettingsOtp: (challenge_token: string, gmail_access_token?: string | null) =>
+    apiFetch<OtpChallengeResponse>('/api/settings/profile/resend-otp', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_token, gmail_access_token }),
+    }),
+
+  request2faOtp: (enable: boolean, gmail_access_token?: string | null) =>
+    apiFetch<OtpChallengeResponse>('/api/settings/2fa/request-otp', {
+      method: 'POST',
+      body: JSON.stringify({ enable, gmail_access_token }),
+    }),
+
+  verify2faOtp: (payload: { challenge_token: string; otp: string }) =>
+    apiFetch<{ user: User }>('/api/settings/2fa/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePassword: async (current_password: string, new_password: string) => {
+    const res = await apiFetch<{ ok: boolean; token?: string }>('/api/settings/password', {
       method: 'PUT',
       body: JSON.stringify({ current_password, new_password }),
+    });
+    if (res.token) {
+      authToken = res.token;
+    }
+    return res;
+  },
+
+  getSessions: () => apiFetch<{ sessions: SessionInfo[] }>('/api/settings/sessions'),
+
+  deleteAccount: (payload: { password?: string; confirm_text?: string }) =>
+    apiFetch<{ deleted: boolean }>('/api/settings/account', {
+      method: 'DELETE',
+      body: JSON.stringify(payload),
     }),
+
+  downloadBackup: async () => {
+    const headers = new Headers();
+    if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+    const res = await fetch('/api/backup', { headers });
+    if (!res.ok) throw new Error('Unable to export database backup.');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `spendwise-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
 };

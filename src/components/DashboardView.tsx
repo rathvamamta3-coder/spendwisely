@@ -9,40 +9,45 @@ import {
   Tooltip,
 } from 'chart.js';
 import { Bar, Doughnut } from 'react-chartjs-2';
-import { AlertTriangle, ArrowRight, Plus, Upload } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Plus } from 'lucide-react';
 import { api, formatDateShort, formatINR, formatMonthLabel } from '../lib/api';
-import type { DashboardSummary, Transaction } from '../types';
+import { TRANSLATIONS } from '../lib/i18n';
+import type { DashboardSummary, ExpenseRecord, IncomeRecord, Language, User } from '../types';
 
 ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend);
 
 const CATEGORY_COLORS = [
+  '#134e4a',
   '#0f766e',
   '#0284c7',
   '#d97706',
   '#475569',
   '#dc2626',
-  '#059669',
   '#7c3aed',
   '#64748b',
 ];
 
 interface DashboardViewProps {
+  user: User;
+  language: Language;
   monthYear: string;
   onMonthChange: (m: string) => void;
   refreshTick: number;
-  onOpenAddModal: (type: 'Income' | 'Expense') => void;
-  onNavigate: (page: string) => void;
+  onNavigate: (page: 'income' | 'expenses' | 'reports' | 'budget') => void;
   onUnreadCountChange: (count: number) => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
+  user,
+  language,
   monthYear,
   onMonthChange,
   refreshTick,
-  onOpenAddModal,
   onNavigate,
   onUnreadCountChange,
 }) => {
+  const t = TRANSLATIONS[language];
+  const isHi = language === 'hi';
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -59,13 +64,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onUnreadCountChange(res.unread_notifications);
       })
       .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load dashboard.');
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load dashboard.');
       })
       .finally(() => {
         if (active) setLoading(false);
       });
-
     return () => {
       active = false;
     };
@@ -82,10 +85,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             />
           ))}
         </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="h-72 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 animate-pulse" />
-          <div className="h-72 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 animate-pulse" />
-        </div>
       </div>
     );
   }
@@ -100,75 +99,64 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   if (!data) return null;
 
-  const hasTransactions = data.total_income > 0 || data.total_expenses > 0;
-
-  const doughnutData = {
-    labels: data.category_breakdown.map((c) => c.category),
-    datasets: [
-      {
-        data: data.category_breakdown.map((c) => c.total),
-        backgroundColor: data.category_breakdown.map(
-          (_, idx) => CATEGORY_COLORS[idx % CATEGORY_COLORS.length]
-        ),
-        borderWidth: 0,
-      },
-    ],
-  };
-
-  const barData = {
-    labels: data.monthly_trend.map((m) => formatMonthLabel(m.month)),
-    datasets: [
-      {
-        label: 'Income',
-        data: data.monthly_trend.map((m) => m.income),
-        backgroundColor: '#0f766e',
-        borderRadius: 4,
-      },
-      {
-        label: 'Expenses',
-        data: data.monthly_trend.map((m) => m.expenses),
-        backgroundColor: '#94a3b8',
-        borderRadius: 4,
-      },
-    ],
-  };
+  const hasRecords = data.total_income > 0 || data.total_expenses > 0;
 
   return (
     <div className="space-y-6">
-      {/* Month Filter & Quick Actions Row */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 font-display">
-            Financial Overview
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            {formatMonthLabel(data.month_year)} summary and all-time balances
-          </p>
+        <div className="flex items-center gap-3.5 min-w-0">
+          {user.avatar_url ? (
+            <img
+              src={user.avatar_url}
+              alt={user.name}
+              referrerPolicy="no-referrer"
+              className="w-11 h-11 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+            />
+          ) : (
+            <div className="w-11 h-11 rounded-full bg-indigo-600/10 dark:bg-indigo-400/15 flex items-center justify-center text-sm font-semibold text-indigo-700 dark:text-indigo-300 shrink-0">
+              {user.name.slice(0, 2).toUpperCase()}
+            </div>
+          )}
+          <div className="min-w-0">
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 font-display truncate">
+              {t.dashboardTitle}
+            </h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+              {formatMonthLabel(data.month_year)}
+              <span aria-hidden="true" className="mx-2 text-slate-400">·</span>
+              <span className="font-medium text-slate-700 dark:text-slate-200">{user.name}</span>
+            </p>
+          </div>
         </div>
 
         <div className="flex items-center gap-3 flex-wrap">
-          <label htmlFor="dashboard-month" className="sr-only">
-            Select Month
-          </label>
           <input
-            id="dashboard-month"
             type="month"
             value={monthYear}
             onChange={(e) => onMonthChange(e.target.value)}
+            aria-label="Select month"
             className="px-3 py-2 text-sm tabular-nums border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
           />
           <button
             type="button"
-            onClick={() => onNavigate('import')}
-            className="px-3.5 py-2 text-sm font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
+            onClick={() => onNavigate('income')}
+            className="px-3.5 py-2 text-sm font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
           >
-            <Upload className="w-4 h-4" />
-            <span>Import Statement</span>
+            <Plus className="w-4 h-4" />
+            <span>{t.addIncome}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('expenses')}
+            className="px-3.5 py-2 text-sm font-medium bg-[#293345] hover:bg-[#1e2636] text-white rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>{t.addExpense}</span>
           </button>
         </div>
       </div>
 
-      {/* Budget Alert Banner (>= 80% or >= 100%) */}
+      {/* Budget Alert Banner */}
       {(data.budget_status === 'warning' || data.budget_status === 'exceeded') && data.budget && (
         <div
           role="status"
@@ -183,12 +171,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div>
               <p className="text-sm font-semibold">
                 {data.budget_status === 'exceeded'
-                  ? `Monthly budget exceeded (${data.budget_percent}% used)`
-                  : `Monthly budget approaching limit (${data.budget_percent}% used)`}
+                  ? isHi
+                    ? `मासिक बजट सीमा पार हो गई (${data.budget_percent}%)`
+                    : `Monthly budget exceeded (${data.budget_percent}% used)`
+                  : isHi
+                    ? `मासिक बजट सीमा के करीब (${data.budget_percent}%)`
+                    : `Monthly budget approaching limit (${data.budget_percent}% used)`}
               </p>
               <p className="text-xs mt-0.5 opacity-90 tabular-nums">
-                Spent {formatINR(data.month_expenses)} out of {formatINR(data.budget.limit_amount)} for{' '}
-                {formatMonthLabel(data.month_year)}.
+                {formatINR(data.month_expenses)} / {formatINR(data.budget.limit_amount)} (
+                {formatMonthLabel(data.month_year)})
               </p>
             </div>
           </div>
@@ -197,15 +189,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             onClick={() => onNavigate('budget')}
             className="text-xs font-medium underline underline-offset-4 self-start sm:self-center whitespace-nowrap"
           >
-            Adjust Budget
+            {isHi ? 'बजट बदलें' : 'Adjust Budget'}
           </button>
         </div>
       )}
 
-      {/* 4-Column KPI Summary Grid */}
+      {/* 4-Column KPI Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Income</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.totalIncome}</p>
           <p className="mt-2 text-2xl font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums font-display">
             {formatINR(data.total_income)}
           </p>
@@ -215,7 +207,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Expenses</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.totalExpenses}</p>
           <p className="mt-2 text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums font-display">
             {formatINR(data.total_expenses)}
           </p>
@@ -225,7 +217,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Available Balance</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.availableBalance}</p>
           <p
             className={`mt-2 text-2xl font-semibold tabular-nums font-display ${
               data.available_balance >= 0
@@ -236,16 +228,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {formatINR(data.available_balance)}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Total Income minus Total Expenses
+            {isHi ? 'कुल आय − कुल खर्च' : 'Total Income minus Total Expenses'}
           </p>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
           <div className="flex items-center justify-between">
-            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Monthly Budget</p>
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.monthlyBudget}</p>
             {data.budget && (
               <span className="text-xs font-medium tabular-nums text-slate-600 dark:text-slate-300">
-                {data.budget_percent}% used
+                {data.budget_percent}%
               </span>
             )}
           </div>
@@ -261,7 +253,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       ? 'bg-red-600'
                       : data.budget_status === 'warning'
                         ? 'bg-amber-500'
-                        : 'bg-teal-600'
+                        : 'bg-indigo-600'
                   }`}
                   style={{ width: `${Math.min(data.budget_percent, 100)}%` }}
                 />
@@ -269,103 +261,90 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </>
           ) : (
             <div className="mt-2">
-              <p className="text-sm text-slate-500 dark:text-slate-400">No budget set</p>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {isHi ? 'कोई बजट सेट नहीं' : 'No budget set'}
+              </p>
               <button
                 type="button"
                 onClick={() => onNavigate('budget')}
-                className="mt-2 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline"
+                className="mt-2 text-xs font-medium text-indigo-700 dark:text-indigo-400 hover:underline"
               >
-                Set monthly limit
+                {isHi ? 'मासिक बजट सेट करें' : 'Set monthly limit'}
               </button>
             </div>
           )}
         </div>
       </div>
 
-      {/* Empty State if fresh user has 0 transactions */}
-      {!hasTransactions ? (
+      {!hasRecords ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center">
           <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100 font-display">
-            Your ledger is empty
+            {isHi ? 'आपका रिकॉर्ड खाली है' : 'Your ledger has no records yet'}
           </h2>
           <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Start by recording your first cash or UPI transaction, or import a bank statement CSV
-            safely in memory.
+            {isHi
+              ? 'ऊपर दिए गए बटन से अपनी पहली आय या दैनिक खर्च जोड़कर शुरुआत करें।'
+              : 'Use the buttons above to add your first income source or daily expense entry.'}
           </p>
-          <div className="mt-5 flex items-center justify-center gap-3 flex-wrap">
-            <button
-              type="button"
-              onClick={() => onOpenAddModal('Expense')}
-              className="px-4 py-2 text-sm font-medium bg-slate-900 hover:bg-slate-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Log First Entry</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('import')}
-              className="px-4 py-2 text-sm font-medium border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
-            >
-              Import Bank CSV
-            </button>
-          </div>
         </div>
       ) : (
         <>
-          {/* Visual Charts Grid */}
+          {/* Charts Row */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
               <div className="flex items-center justify-between mb-4">
                 <div>
                   <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
-                    Spending by Category
+                    {isHi ? 'श्रेणी के अनुसार खर्च' : 'Expenses by Category'}
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {formatMonthLabel(data.month_year)} expense distribution
+                    {formatMonthLabel(data.month_year)}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => onNavigate('reports')}
-                  className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline whitespace-nowrap"
+                  className="text-xs font-medium text-indigo-700 dark:text-indigo-400 hover:underline whitespace-nowrap"
                 >
-                  Full Report
+                  {isHi ? 'पूरी रिपोर्ट' : 'View Reports'}
                 </button>
               </div>
 
               {data.category_breakdown.length === 0 ? (
-                <div className="h-56 flex items-center justify-center text-sm text-slate-500">
-                  No expenses recorded for {formatMonthLabel(data.month_year)}.
+                <div className="h-52 flex items-center justify-center text-sm text-slate-500">
+                  {isHi ? 'इस महीने कोई खर्च नहीं' : 'No expenses recorded this month.'}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
                   <div className="h-52 flex items-center justify-center">
                     <Doughnut
-                      data={doughnutData}
+                      data={{
+                        labels: data.category_breakdown.map((c) => c.category),
+                        datasets: [
+                          {
+                            data: data.category_breakdown.map((c) => c.total),
+                            backgroundColor: data.category_breakdown.map(
+                              (_, idx) => CATEGORY_COLORS[idx % CATEGORY_COLORS.length]
+                            ),
+                            borderWidth: 0,
+                          },
+                        ],
+                      }}
                       options={{
                         responsive: true,
                         maintainAspectRatio: false,
                         cutout: '64%',
-                        plugins: {
-                          legend: { display: false },
-                          tooltip: {
-                            callbacks: {
-                              label: (ctx) => `${ctx.label}: ${formatINR(Number(ctx.raw))}`,
-                            },
-                          },
-                        },
+                        plugins: { legend: { display: false } },
                       }}
                     />
                   </div>
                   <div className="space-y-2.5">
-                    {data.category_breakdown.slice(0, 6).map((item, idx) => (
+                    {data.category_breakdown.map((item, idx) => (
                       <div key={item.category} className="flex items-center justify-between text-sm">
                         <div className="flex items-center gap-2 min-w-0">
                           <span
                             className="w-2.5 h-2.5 rounded-xs shrink-0"
-                            style={{
-                              backgroundColor: CATEGORY_COLORS[idx % CATEGORY_COLORS.length],
-                            }}
+                            style={{ backgroundColor: CATEGORY_COLORS[idx % CATEGORY_COLORS.length] }}
                           />
                           <span className="text-slate-700 dark:text-slate-300 truncate">
                             {item.category}
@@ -382,45 +361,44 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-              <div className="flex items-center justify-between mb-4">
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
-                    Income vs Expenses
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Monthly cash flow comparison
-                  </p>
-                </div>
+              <div className="mb-4">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
+                  {isHi ? 'मासिक आय बनाम खर्च' : 'Income vs Expenses'}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {isHi ? 'पिछले महीनों की तुलना' : 'Monthly summary'}
+                </p>
               </div>
-
               <div className="h-56">
                 <Bar
-                  data={barData}
+                  data={{
+                    labels: data.monthly_trend.map((m) => formatMonthLabel(m.month)),
+                    datasets: [
+                      {
+                        label: isHi ? 'आय' : 'Income',
+                        data: data.monthly_trend.map((m) => m.income),
+                        backgroundColor: '#134e4a',
+                        borderRadius: 4,
+                      },
+                      {
+                        label: isHi ? 'खर्च' : 'Expenses',
+                        data: data.monthly_trend.map((m) => m.expenses),
+                        backgroundColor: '#94a3b8',
+                        borderRadius: 4,
+                      },
+                    ],
+                  }}
                   options={{
                     responsive: true,
                     maintainAspectRatio: false,
-                    plugins: {
-                      legend: {
-                        position: 'bottom',
-                        labels: { boxWidth: 12, usePointStyle: false },
-                      },
-                      tooltip: {
-                        callbacks: {
-                          label: (ctx) => `${ctx.dataset.label}: ${formatINR(Number(ctx.raw))}`,
-                        },
-                      },
-                    },
+                    plugins: { legend: { position: 'bottom' } },
                     scales: {
                       y: {
                         beginAtZero: true,
-                        ticks: {
-                          callback: (v) => `₹${Number(v).toLocaleString('en-IN')}`,
-                        },
+                        ticks: { callback: (v) => `₹${Number(v).toLocaleString('en-IN')}` },
                         grid: { color: 'rgba(148, 163, 184, 0.15)' },
                       },
-                      x: {
-                        grid: { display: false },
-                      },
+                      x: { grid: { display: false } },
                     },
                   }}
                 />
@@ -428,81 +406,77 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
 
-          {/* Recent Transactions Table */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
-                Recent Transactions
-              </h2>
-              <button
-                type="button"
-                onClick={() => onNavigate('transactions')}
-                className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline inline-flex items-center gap-1 whitespace-nowrap"
-              >
-                <span>View All</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+          {/* Recent Incomes & Recent Expenses (from INCOMES & EXPENSES tables) */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
+                  {isHi ? 'हाल की आय (INCOMES)' : 'Recent Incomes'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('income')}
+                  className="text-xs font-medium text-indigo-700 dark:text-indigo-400 hover:underline inline-flex items-center gap-1"
+                >
+                  <span>{isHi ? 'सभी देखें' : 'Manage'}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {data.recent_incomes.length === 0 ? (
+                <div className="p-6 text-sm text-slate-500">No income entries yet.</div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {data.recent_incomes.map((inc: IncomeRecord) => (
+                    <div key={inc.id} className="px-5 py-3 flex items-center justify-between text-sm">
+                      <div>
+                        <p className="font-medium text-slate-900 dark:text-slate-100">{inc.source}</p>
+                        <p className="text-xs text-slate-500 tabular-nums">
+                          {formatDateShort(inc.income_date)}
+                        </p>
+                      </div>
+                      <span className="font-medium tabular-nums text-emerald-700 dark:text-emerald-400">
+                        +{formatINR(inc.amount)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 text-xs font-medium text-slate-500 dark:text-slate-400">
-                    <th className="py-2.5 px-5">Date</th>
-                    <th className="py-2.5 px-5">Description & Metadata</th>
-                    <th className="py-2.5 px-5">Type</th>
-                    <th className="py-2.5 px-5 text-right">Amount</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-sm">
-                  {data.recent_transactions.map((tx: Transaction) => (
-                    <tr
-                      key={tx.id}
-                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="py-3 px-5 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                        {formatDateShort(tx.date)}
-                      </td>
-                      <td className="py-3 px-5">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">
-                          {tx.description}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
-                          <span>{tx.category}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{tx.payment_method}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {tx.source}
-                            {tx.masked_number ? ` (${tx.masked_number})` : ''}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-3 px-5 whitespace-nowrap">
-                        <span
-                          className={`text-xs font-medium ${
-                            tx.type === 'Income'
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-slate-600 dark:text-slate-300'
-                          }`}
-                        >
-                          {tx.type}
-                        </span>
-                      </td>
-                      <td
-                        className={`py-3 px-5 text-right font-medium tabular-nums whitespace-nowrap ${
-                          tx.type === 'Income'
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-slate-900 dark:text-slate-100'
-                        }`}
-                      >
-                        {tx.type === 'Income' ? '+' : '-'}
-                        {formatINR(tx.amount)}
-                      </td>
-                    </tr>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
+                  {isHi ? 'हाल के खर्च (EXPENSES)' : 'Recent Expenses'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('expenses')}
+                  className="text-xs font-medium text-indigo-700 dark:text-indigo-400 hover:underline inline-flex items-center gap-1"
+                >
+                  <span>{isHi ? 'सभी देखें' : 'Manage'}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {data.recent_expenses.length === 0 ? (
+                <div className="p-6 text-sm text-slate-500">No expense entries yet.</div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {data.recent_expenses.map((exp: ExpenseRecord) => (
+                    <div key={exp.id} className="px-5 py-3 flex items-center justify-between text-sm">
+                      <div>
+                        <p className="font-medium text-slate-900 dark:text-slate-100">{exp.title}</p>
+                        <p className="text-xs text-slate-500">
+                          {exp.category} · {exp.payment_method} ·{' '}
+                          <span className="tabular-nums">{formatDateShort(exp.expense_date)}</span>
+                        </p>
+                      </div>
+                      <span className="font-medium tabular-nums text-slate-900 dark:text-slate-100">
+                        -{formatINR(exp.amount)}
+                      </span>
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              )}
             </div>
           </div>
         </>

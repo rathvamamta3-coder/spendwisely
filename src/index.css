@@ -6,6 +6,8 @@
     --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
     --font-body: "DM Sans", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --brand-navy: #293345;
+    --brand-navy-deep: #1e2636;
   }
 
   html {
@@ -14,6 +16,7 @@
     background-color: #f8fafc;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    scroll-behavior: smooth;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -25,6 +28,18 @@
   }
 }
 
+/* Exact crop of the uploaded SpendWise wallet emblem (428x428 at 422,266 on 1264x1264) */
+.spendwise-emblem-img {
+  position: absolute;
+  max-width: none;
+  width: 295.33%;
+  height: 295.33%;
+  left: -98.6%;
+  top: -62.15%;
+  pointer-events: none;
+  user-select: none;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
@@ -34,5 +49,6 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
