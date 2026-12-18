@@ -1,0 +1,6 @@
+{
+  "name": "SpendWise",
+  "description": "Privacy-first personal finance and expense management platform with manual tracking, in-memory CSV bank statement parsing, RBI Account Aggregator sync, monthly budgets, and financial reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
