@@ -1,17 +1,145 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { BindParams, SqlValue } from 'sql.js';
+
+interface SqliteRunResult {
+  changes: number | bigint;
+  lastInsertRowid: number | bigint;
+}
+
+interface SqliteStatement {
+  get: (...params: unknown[]) => unknown;
+  all: (...params: unknown[]) => unknown[];
+  run: (...params: unknown[]) => SqliteRunResult;
+}
+
+interface SqliteDatabase {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatement;
+}
 
 const dbPath = path.resolve(process.cwd(), 'spendwise.db');
-export const db = new DatabaseSync(dbPath);
 
-db.exec('PRAGMA busy_timeout = 5000;');
-const currentJournal = db.prepare('PRAGMA journal_mode;').get() as { journal_mode?: string } | undefined;
-if (currentJournal?.journal_mode?.toLowerCase() === 'wal') {
-  db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-  db.exec('PRAGMA journal_mode = DELETE;');
+function normalizeParams(params: unknown[]): SqlValue[] {
+  return params.map((value) => {
+    if (value === undefined || value === null) return null;
+    if (typeof value === 'boolean') return value ? 1 : 0;
+    if (typeof value === 'bigint') return Number(value);
+    if (value instanceof Uint8Array) return value;
+    return value as string | number;
+  });
 }
-db.exec('PRAGMA foreign_keys = ON;');
+
+async function openDatabase(): Promise<SqliteDatabase> {
+  // Prefer native built-in node:sqlite on Node.js 22.5+, and gracefully fall back
+  // to pure-WASM sql.js on older runtimes such as Node.js 20.x (CodeSandbox).
+  try {
+    const sqliteModule = await import('node:sqlite');
+    const nativeDb = new sqliteModule.DatabaseSync(dbPath);
+    nativeDb.exec('PRAGMA busy_timeout = 5000;');
+    const currentJournal = nativeDb.prepare('PRAGMA journal_mode;').get() as
+      | { journal_mode?: string }
+      | undefined;
+    if (currentJournal?.journal_mode?.toLowerCase() === 'wal') {
+      nativeDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      nativeDb.exec('PRAGMA journal_mode = DELETE;');
+    }
+    nativeDb.exec('PRAGMA foreign_keys = ON;');
+    return nativeDb as unknown as SqliteDatabase;
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code !== 'ERR_UNKNOWN_BUILTIN_MODULE' && code !== 'ERR_MODULE_NOT_FOUND') {
+      throw err;
+    }
+    return createSqlJsDatabase(dbPath);
+  }
+}
+
+async function createSqlJsDatabase(filePath: string): Promise<SqliteDatabase> {
+  const sqlJsModule = await import('sql.js');
+  const initSqlJs =
+    typeof sqlJsModule.default === 'function'
+      ? sqlJsModule.default
+      : (sqlJsModule as unknown as () => ReturnType<typeof sqlJsModule.default>);
+
+  const SQL = await initSqlJs({
+    locateFile: (file: string) => path.resolve(process.cwd(), 'node_modules/sql.js/dist', file),
+  });
+
+  const existingBytes = fs.existsSync(filePath) ? fs.readFileSync(filePath) : undefined;
+  const wasmDb = existingBytes && existingBytes.length > 0 ? new SQL.Database(existingBytes) : new SQL.Database();
+  wasmDb.exec('PRAGMA foreign_keys = ON;');
+
+  const persist = () => {
+    const data = wasmDb.export();
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, Buffer.from(data));
+    fs.renameSync(tmpPath, filePath);
+  };
+
+  if (!existingBytes || existingBytes.length === 0) {
+    persist();
+  }
+
+  return {
+    exec(sql: string): void {
+      wasmDb.exec(sql);
+      if (/\b(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|VACUUM)\b/i.test(sql)) {
+        persist();
+      }
+    },
+    prepare(sql: string): SqliteStatement {
+      return {
+        get(...params: unknown[]): unknown {
+          const stmt = wasmDb.prepare(sql);
+          try {
+            if (params.length > 0) {
+              stmt.bind(normalizeParams(params) as BindParams);
+            }
+            if (!stmt.step()) return undefined;
+            return stmt.getAsObject();
+          } finally {
+            stmt.free();
+          }
+        },
+        all(...params: unknown[]): unknown[] {
+          const stmt = wasmDb.prepare(sql);
+          try {
+            if (params.length > 0) {
+              stmt.bind(normalizeParams(params) as BindParams);
+            }
+            const rows: unknown[] = [];
+            while (stmt.step()) {
+              rows.push(stmt.getAsObject());
+            }
+            return rows;
+          } finally {
+            stmt.free();
+          }
+        },
+        run(...params: unknown[]): SqliteRunResult {
+          const stmt = wasmDb.prepare(sql);
+          try {
+            if (params.length > 0) {
+              stmt.bind(normalizeParams(params) as BindParams);
+            }
+            stmt.step();
+          } finally {
+            stmt.free();
+          }
+          const changes = wasmDb.getRowsModified();
+          const rowIdRes = wasmDb.exec('SELECT last_insert_rowid() AS id;');
+          const lastInsertRowid = Number(rowIdRes[0]?.values?.[0]?.[0] ?? 0);
+          persist();
+          return { changes, lastInsertRowid };
+        },
+      };
+    },
+  };
+}
+
+export const db: SqliteDatabase = await openDatabase();
 
 // Ensure the database uses the exact Synopsis schema: USERS, INCOMES, EXPENSES (+ BUDGETS & NOTIFICATIONS).
 function ensureSynopsisSchema(): void {
