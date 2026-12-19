@@ -30,7 +30,7 @@ import {
   verifyOtpChallenge,
 } from './server/otp.ts';
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT) || 5173;
 const MAX_AMOUNT = 100_000_000;
 const app = express();
 
