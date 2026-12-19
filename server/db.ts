@@ -5,7 +5,12 @@ import { DatabaseSync } from 'node:sqlite';
 const dbPath = path.resolve(process.cwd(), 'spendwise.db');
 export const db = new DatabaseSync(dbPath);
 
-db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
+const currentJournal = db.prepare('PRAGMA journal_mode;').get() as { journal_mode?: string } | undefined;
+if (currentJournal?.journal_mode?.toLowerCase() === 'wal') {
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  db.exec('PRAGMA journal_mode = DELETE;');
+}
 db.exec('PRAGMA foreign_keys = ON;');
 
 // Ensure the database uses the exact Synopsis schema: USERS, INCOMES, EXPENSES (+ BUDGETS & NOTIFICATIONS).

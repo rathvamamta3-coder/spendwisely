@@ -1,4 +1,6 @@
+import 'dotenv/config';
 import fs from 'node:fs';
+import type http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
@@ -30,7 +32,53 @@ import {
   verifyOtpChallenge,
 } from './server/otp.ts';
 
-const PORT = Number(process.env.PORT) || 5173;
+const DEFAULT_PORT = 5173;
+
+function parsePortValue(raw: string | undefined): number | null {
+  if (raw === undefined || raw.trim() === '') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) return null;
+  return parsed;
+}
+
+function resolvePort(): number {
+  const args = process.argv.slice(2);
+  let cliRaw: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if ((arg === '--port' || arg === '-p') && i + 1 < args.length) {
+      cliRaw = args[i + 1];
+      break;
+    }
+    if (arg.startsWith('--port=')) {
+      cliRaw = arg.slice('--port='.length);
+      break;
+    }
+    if (arg.startsWith('-p=')) {
+      cliRaw = arg.slice('-p='.length);
+      break;
+    }
+  }
+
+  if (cliRaw !== undefined) {
+    const cliPort = parsePortValue(cliRaw);
+    if (cliPort !== null) return cliPort;
+    console.warn(`Invalid --port value "${cliRaw}". Falling back to default port ${DEFAULT_PORT}.`);
+  }
+
+  const envRaw = process.env.PORT;
+  if (envRaw !== undefined && envRaw.trim() !== '') {
+    const envPort = parsePortValue(envRaw);
+    if (envPort !== null) return envPort;
+    console.warn(`Invalid PORT env value "${envRaw}". Falling back to default port ${DEFAULT_PORT}.`);
+  }
+
+  return DEFAULT_PORT;
+}
+
+const PORT = resolvePort();
 const MAX_AMOUNT = 100_000_000;
 const app = express();
 
@@ -1650,8 +1698,45 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SpendWise server running on http://0.0.0.0:${PORT}`);
+  const { port: activePort } = await listenWithFallback(PORT);
+  console.log(`SpendWise server running on http://localhost:${activePort} (http://0.0.0.0:${activePort})`);
+}
+
+function listenWithFallback(
+  initialPort: number,
+  maxRetries = 10
+): Promise<{ server: http.Server; port: number }> {
+  return new Promise((resolve, reject) => {
+    const attempt = (targetPort: number, remaining: number) => {
+      const server = app.listen(targetPort, '0.0.0.0');
+
+      const onError = (err: NodeJS.ErrnoException) => {
+        server.removeListener('listening', onListening);
+        if (err.code === 'EADDRINUSE' && remaining > 0) {
+          const nextPort = targetPort === 0 || targetPort >= 65535 ? 0 : targetPort + 1;
+          console.warn(
+            `Port ${targetPort} is already in use. Trying ${
+              nextPort === 0 ? 'an available port' : `port ${nextPort}`
+            }...`
+          );
+          attempt(nextPort, remaining - 1);
+          return;
+        }
+        reject(err);
+      };
+
+      const onListening = () => {
+        server.removeListener('error', onError);
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr !== null ? addr.port : targetPort;
+        resolve({ server, port: actualPort });
+      };
+
+      server.once('error', onError);
+      server.once('listening', onListening);
+    };
+
+    attempt(initialPort, maxRetries);
   });
 }
 
