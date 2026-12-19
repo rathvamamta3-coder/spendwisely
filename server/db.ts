@@ -34,26 +34,32 @@ function normalizeParams(params: unknown[]): SqlValue[] {
 async function openDatabase(): Promise<SqliteDatabase> {
   // Prefer native built-in node:sqlite on Node.js 22.5+, and gracefully fall back
   // to pure-WASM sql.js on older runtimes such as Node.js 20.x (CodeSandbox).
-  try {
-    const sqliteModule = await import('node:sqlite');
-    const nativeDb = new sqliteModule.DatabaseSync(dbPath);
-    nativeDb.exec('PRAGMA busy_timeout = 5000;');
-    const currentJournal = nativeDb.prepare('PRAGMA journal_mode;').get() as
-      | { journal_mode?: string }
-      | undefined;
-    if (currentJournal?.journal_mode?.toLowerCase() === 'wal') {
-      nativeDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-      nativeDb.exec('PRAGMA journal_mode = DELETE;');
+  const [major = 0, minor = 0] = process.versions.node.split('.').map((n) => Number(n));
+  const supportsNodeSqlite = major > 22 || (major === 22 && minor >= 5);
+
+  if (supportsNodeSqlite) {
+    try {
+      const builtinName = 'node:sqlite';
+      const sqliteModule = (await import(/* @vite-ignore */ builtinName)) as typeof import('node:sqlite');
+      const nativeDb = new sqliteModule.DatabaseSync(dbPath);
+      nativeDb.exec('PRAGMA busy_timeout = 5000;');
+      const currentJournal = nativeDb.prepare('PRAGMA journal_mode;').get() as
+        | { journal_mode?: string }
+        | undefined;
+      if (currentJournal?.journal_mode?.toLowerCase() === 'wal') {
+        nativeDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        nativeDb.exec('PRAGMA journal_mode = DELETE;');
+      }
+      nativeDb.exec('PRAGMA foreign_keys = ON;');
+      return nativeDb as unknown as SqliteDatabase;
+    } catch {
+      console.warn('Native node:sqlite could not be loaded; falling back to sql.js.');
     }
-    nativeDb.exec('PRAGMA foreign_keys = ON;');
-    return nativeDb as unknown as SqliteDatabase;
-  } catch (err) {
-    const code = (err as { code?: unknown } | null)?.code;
-    if (code !== 'ERR_UNKNOWN_BUILTIN_MODULE' && code !== 'ERR_MODULE_NOT_FOUND') {
-      throw err;
-    }
-    return createSqlJsDatabase(dbPath);
+  } else {
+    console.log(`Node.js v${process.versions.node} detected; using sql.js SQLite engine.`);
   }
+
+  return createSqlJsDatabase(dbPath);
 }
 
 async function createSqlJsDatabase(filePath: string): Promise<SqliteDatabase> {
